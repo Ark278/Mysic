@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../services/room_service.dart';
 import '../services/download_manager.dart';
@@ -34,7 +35,9 @@ class _RoomScreenState extends State<RoomScreen> {
       _roomService.stopHostAdvertisement();
       _adStarted = false;
     }
-    _roomService.leaveCurrentRoom();
+    // leaveCurrentRoom() notifies listeners; the tree is locked during
+    // dispose, so leave once the current frame's work is done.
+    scheduleMicrotask(_roomService.leaveCurrentRoom);
     super.dispose();
   }
 

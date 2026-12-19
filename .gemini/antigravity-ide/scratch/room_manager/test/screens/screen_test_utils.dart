@@ -80,22 +80,10 @@ Future<void> unmountApp(WidgetTester tester) async {
 /// Prepares a screen test: a phone-sized portrait surface (360x800 logical)
 /// and an error filter.
 ///
-/// Layout overflow reports are always dropped: flutter_test renders every
-/// glyph as a full-width square (the Ahem test font), so rows of text that fit
-/// with real fonts overflow here.
-///
-/// Unless [strict] is set, reports of these known, still-open bugs are dropped
-/// too, so the rest of each flow can be tested. Each is pinned by a skipped
-/// strict test that should be unskipped once it is fixed:
-///
-/// * CreateRoomScreen calls RoomService.createRoom() (which notifies) from
-///   didChangeDependencies: "setState() or markNeedsBuild() called during
-///   build" (create_room_screen_test.dart).
-/// * RoomScreen.dispose calls RoomService.leaveCurrentRoom() (which notifies)
-///   while the tree is being unmounted: "setState() or markNeedsBuild() called
-///   when widget tree was locked" (room_screen_test.dart).
-///
-/// Every other FlutterError still fails the test.
+/// Layout overflow reports are dropped: flutter_test renders every glyph as a
+/// full-width square (the Ahem test font), so rows of text that fit with real
+/// fonts overflow here. Every other FlutterError still fails the test.
+/// [strict] is kept for call sites and has no extra effect.
 void prepareScreenTest(WidgetTester tester, {bool strict = false}) {
   tester.view.physicalSize = const Size(1080, 2400);
   tester.view.devicePixelRatio = 3;
@@ -104,18 +92,7 @@ void prepareScreenTest(WidgetTester tester, {bool strict = false}) {
   final prev = FlutterError.onError;
   FlutterError.onError = (details) {
     final msg = details.exceptionAsString();
-    final stack = details.stack.toString();
     if (msg.contains('A RenderFlex overflowed')) return;
-    if (!strict) {
-      if (msg.contains('called during build') &&
-          stack.contains('RoomService.createRoom')) {
-        return;
-      }
-      if (msg.contains('widget tree was locked') &&
-          stack.contains('_RoomScreenState.dispose')) {
-        return;
-      }
-    }
     prev?.call(details);
   };
   addTearDown(() => FlutterError.onError = prev);

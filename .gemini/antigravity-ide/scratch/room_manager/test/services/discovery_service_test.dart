@@ -120,9 +120,6 @@ void main() {
       await emit(BonsoirDiscoveryServiceLostEvent(service: roomService('Jazz')));
       expect(latest(), isEmpty);
     },
-    skip: 'BUG: rooms are keyed by name + host; a lost event whose service '
-        'carries no host (as platforms may report) matches "Unknown" and the '
-        'room stays listed',
   );
 
   test('updated replaces the room with the new attributes', () async {

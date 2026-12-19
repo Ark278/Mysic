@@ -19,7 +19,7 @@ Verified with real-socket integration tests in
 | Host shares 2 MB file, both clients download, sha256 matches | Pass |
 | Client shares file, host + other client download | Pass |
 | Re-share a file everyone has → "already has" | Pass |
-| Second share during a download | **Bug C** |
+| Second share during a download | **Bug C** (fixed: per-transfer IDs) |
 | Client → other clients custom message | **Bug D** |
 | Host ends room, clients notice | **Bug B** |
 | Client leave / reject in debug build | **Bug A** |
@@ -29,7 +29,7 @@ Bugs:
 
 - **A** `RoomService._onRoomManagerChanged` disposes the RoomManager inside its own `notifyListeners`; debug builds assert, and the dead manager stays referenced. Fix: defer dispose (`scheduleMicrotask`).
 - **B** `RoomManager.endRoom` never closes client WebSockets (upgraded sockets are detached from HttpServer), so clients never see the room end. Fix: close every socket in `_clients` first.
-- **C** `FileTransferService.shareFile` force-closes the previous file server, killing in-flight downloads; only one shared file per device. Also hashes by loading whole files into memory, and `fileExistsLocally` re-hashes every stored file on each share.
+- **C** (fixed in PR 1 with per-transfer IDs, one file server per device, streaming hash) `FileTransferService.shareFile` force-closes the previous file server, killing in-flight downloads; only one shared file per device. Also hashes by loading whole files into memory, and `fileExistsLocally` re-hashes every stored file on each share.
 - **D** `RoomManager._onMessage` relays only FILE_* types; any other client message stops at the host. `RoomService` wires a single `onUnhandledMessage` callback to file transfer, so no other service can receive messages.
 - **E** `endRoom` doesn't await `_server.close`, so re-binding the same port right away can fail.
 - Minor: `updateHostAdvertisement` stops/starts mDNS on each member change, so the room flickers in other devices' discovery lists. The receiver's saved file path isn't exposed, so nothing can open a downloaded file by hash.
@@ -109,7 +109,7 @@ Every 1 s: `err = position − (serverNow − anchor − userOffsetMs)`, smoothe
 | 2 | Port sync engine (clock sync, drift controller, offset store + widget, 32 tests) from the earlier prototype repo; add `just_audio`, `shared_preferences` | — |
 | 3 | PlaybackHub (host) + PlaybackService (every device) implementing 2.1–2.5, with loopback integration tests | 1, 2 |
 | 4 | Player screen in RoomScreen: track name, play/pause, seek bar, ±10 ms controls, per-member ready state | 3 |
-| 5 | Bug C (several shared files at once, streaming hash) for playlists | — (follow-up) |
+| 5 | Bug C (several shared files at once, streaming hash) | done |
 | 6 | On-device check: 2–4 phones, record with one mic, measure offset | 4 (needs your devices) |
 
 ## 4. Acceptance

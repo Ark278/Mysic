@@ -162,11 +162,5 @@ void main() {
       expect(find.text('Something went wrong'), findsOneWidget);
       await finishScanTimer(tester);
     },
-    // BUG: DiscoveryService.start() never throws (it reports failures as a
-    // stream error) and JoinRoomScreen listens without onError, so the error
-    // is unhandled and the screen keeps "Scanning..." until the timeout,
-    // then shows "No rooms found". The screen's error branch is unreachable
-    // for discovery failures. Unskip once fixed.
-    skip: true,
   );
 }

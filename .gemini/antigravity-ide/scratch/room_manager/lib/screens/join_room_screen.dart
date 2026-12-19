@@ -29,12 +29,19 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
 
   Future<void> _startDiscovery() async {
     _streamSubscription?.cancel();
-    _discovery.roomsStream.listen((rooms) {
+    _streamSubscription = _discovery.roomsStream.listen((rooms) {
       if (mounted) {
         setState(() {
           _rooms = rooms;
           _isScanning = false;
           _error = null;
+        });
+      }
+    }, onError: (Object e) {
+      if (mounted) {
+        setState(() {
+          _isScanning = false;
+          _error = 'Failed to start discovery: $e';
         });
       }
     });

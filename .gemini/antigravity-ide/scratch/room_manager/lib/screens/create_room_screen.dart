@@ -17,12 +17,14 @@ class _CreateRoomScreenState extends State<CreateRoomScreen> {
   final _nameController = TextEditingController();
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (_generatedCode == null) {
-      final roomService = RoomStateProvider.of(context);
-      _generatedCode = roomService.createRoom();
-    }
+  void initState() {
+    super.initState();
+    // createRoom() notifies listeners, so it must not run during build.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _generatedCode != null) return;
+      final code = RoomStateProvider.of(context).createRoom();
+      setState(() => _generatedCode = code);
+    });
   }
 
   @override

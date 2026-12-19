@@ -30,8 +30,6 @@ void main() {
         expect(a.hashCode, b.hashCode);
         expect({a, b}, hasLength(1));
       },
-      skip: 'BUG: Room.hashCode uses List.hashCode (identity), so equal rooms '
-          'with different list instances hash differently',
     );
 
     test('copyWith replaces only the given fields', () {

@@ -194,11 +194,5 @@ void main() {
       await tester.pumpAndSettle();
       await cleanUp(tester);
     },
-    // BUG: RoomScreen.dispose calls RoomService.leaveCurrentRoom(), whose
-    // notifyListeners() marks RoomStateProvider dirty while the tree is
-    // locked ("setState() or markNeedsBuild() called when widget tree was
-    // locked" in debug builds) every time the room screen closes. Unskip
-    // once fixed.
-    skip: true,
   );
 }

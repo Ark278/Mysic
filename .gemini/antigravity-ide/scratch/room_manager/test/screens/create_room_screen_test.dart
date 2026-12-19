@@ -33,11 +33,6 @@ void main() {
       await tester.tap(find.text('launch'));
       await tester.pumpAndSettle();
     },
-    // BUG: CreateRoomScreen.didChangeDependencies calls
-    // RoomService.createRoom(), whose notifyListeners() marks
-    // RoomStateProvider dirty during build ("setState() or markNeedsBuild()
-    // called during build" in debug builds). Unskip once fixed.
-    skip: true,
   );
 
   testWidgets('shows a fresh 6-character code that is registered as hosted',

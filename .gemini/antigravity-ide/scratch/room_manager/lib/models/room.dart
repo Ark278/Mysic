@@ -26,7 +26,7 @@ class Room {
   }
 
   @override
-  int get hashCode => code.hashCode ^ members.hashCode;
+  int get hashCode => Object.hash(code, Object.hashAll(members));
 
   bool _listEquals(List<String> a, List<String> b) {
     if (a.length != b.length) return false;

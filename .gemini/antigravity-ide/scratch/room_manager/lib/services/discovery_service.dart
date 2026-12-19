@@ -61,8 +61,10 @@ class DiscoveryService {
   }
 
   void _removeRoom(BonsoirService service) {
-    final host = service.host ?? 'Unknown';
-    _rooms.removeWhere((r) => r.name == service.name && r.hostIp == host);
+    // Lost events may arrive unresolved (no host): then match by name only.
+    final host = service.host;
+    _rooms.removeWhere((r) =>
+        r.name == service.name && (host == null || r.hostIp == host));
     _controller.add(List.unmodifiable(_rooms));
   }
 
