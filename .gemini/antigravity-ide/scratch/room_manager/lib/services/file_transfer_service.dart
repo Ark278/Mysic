@@ -25,6 +25,16 @@ class FileTransferService extends ChangeNotifier {
   String? _localUserId;
   String? _customStoragePath;
 
+  /// sha256 -> local path of a file with that content (the original file for
+  /// a sender, the downloaded file for a receiver).
+  final Map<String, String> _pathByHash = {};
+  final StreamController<String> _fileAvailable =
+      StreamController<String>.broadcast();
+
+  /// Emits a sha256 each time a file with that hash becomes available locally
+  /// (shared, downloaded, or found already on disk).
+  Stream<String> get fileAvailable => _fileAvailable.stream;
+
   DownloadManager get downloadManager => _downloadManager;
   FileMetadata? get sharedFileMetadata => _sharedFileMetadata;
   FileMetadata? get pendingMetadata => _pendingMetadata;
@@ -69,6 +79,63 @@ class FileTransferService extends ChangeNotifier {
     return dir;
   }
 
+  void _indexFile(String hash, String path) {
+    final isNew = _pathByHash[hash] != path;
+    // A path holds one content: drop entries for whatever was there before.
+    _pathByHash.removeWhere((h, p) => p == path && h != hash);
+    _pathByHash[hash] = path;
+    if (isNew && !_fileAvailable.isClosed) _fileAvailable.add(hash);
+  }
+
+  /// Local path of a file whose content hash is [sha256Hash], or null.
+  /// Uses the in-memory index first, then scans the storage directory.
+  Future<String?> localPathFor(String sha256Hash) async {
+    final known = _pathByHash[sha256Hash];
+    if (known != null) {
+      if (await File(known).exists()) return known;
+      _pathByHash.remove(sha256Hash);
+    }
+    final dir = await getStorageDirectory();
+    if (!await dir.exists()) return null;
+    final indexedPaths = _pathByHash.values.toSet();
+    await for (final entity in dir.list()) {
+      if (entity is! File || indexedPaths.contains(entity.path)) continue;
+      try {
+        final hash = sha256.convert(await entity.readAsBytes()).toString();
+        _indexFile(hash, entity.path);
+        if (hash == sha256Hash) return entity.path;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Completes with the local path once a file with [sha256Hash] is available
+  /// (e.g. after its download finishes), or null after [timeout].
+  Future<String?> waitForFile(String sha256Hash,
+      {Duration timeout = const Duration(minutes: 5)}) async {
+    final completer = Completer<String?>();
+    final sub = fileAvailable.listen((hash) {
+      final path = _pathByHash[hash];
+      if (hash == sha256Hash && path != null && !completer.isCompleted) {
+        completer.complete(path);
+      }
+    });
+    try {
+      final now = await localPathFor(sha256Hash);
+      if (now != null && !completer.isCompleted) completer.complete(now);
+      return await completer.future
+          .timeout(timeout, onTimeout: () => null);
+    } finally {
+      await sub.cancel();
+    }
+  }
+
+  @override
+  void dispose() {
+    _fileAvailable.close();
+    super.dispose();
+  }
+
   String _generateFileId() {
     final random = Random.secure();
     return List.generate(16, (_) => random.nextInt(16).toRadixString(16)).join();
@@ -108,6 +175,8 @@ class FileTransferService extends ChangeNotifier {
     _fileServer!.listen((request) {
       _serveFile(request, file, authToken);
     });
+
+    _indexFile(hash, file.absolute.path);
 
     _senderUserId = senderUserId;
 
@@ -220,21 +289,8 @@ class FileTransferService extends ChangeNotifier {
     return '${dir.path}/$cleanFileName';
   }
 
-  Future<bool> fileExistsLocally(String sha256Hash) async {
-    final dir = await getStorageDirectory();
-    if (!await dir.exists()) return false;
-
-    await for (final entity in dir.list()) {
-      if (entity is File) {
-        try {
-          final bytes = await entity.readAsBytes();
-          final hash = sha256.convert(bytes).toString();
-          if (hash == sha256Hash) return true;
-        } catch (_) {}
-      }
-    }
-    return false;
-  }
+  Future<bool> fileExistsLocally(String sha256Hash) async =>
+      await localPathFor(sha256Hash) != null;
 
   void handleRoomMessage(Map<String, dynamic> message) {
     final type = message['type'] as String?;
@@ -411,6 +467,7 @@ class FileTransferService extends ChangeNotifier {
       if (task != null) task.elapsed = elapsed;
 
       _downloadManager.completeTask(metadata.fileId);
+      _indexFile(metadata.sha256Hash, File(finalPath).absolute.path);
       _sendTransferStatus(metadata, true, null);
       notifyListeners();
 

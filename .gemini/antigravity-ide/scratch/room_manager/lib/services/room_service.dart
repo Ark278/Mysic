@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
@@ -16,6 +17,7 @@ class RoomService extends ChangeNotifier {
   String? _hostedRoomCode;
   String? _deviceId;
   int? _hostPort;
+  Future<void>? _pendingClose;
   final HostAdvertisementService _hostService = HostAdvertisementService();
   final FileTransferService fileTransferService = FileTransferService();
 
@@ -125,10 +127,14 @@ class RoomService extends ChangeNotifier {
     required String roomCode,
   }) async {
     if (hasActiveServer) {
-      endRoom();
+      await endRoom();
+    } else if (_roomManager != null) {
+      disposeRoomManager();
     }
+    // Wait for any previous server on this device to release its port.
+    final pending = _pendingClose;
+    if (pending != null) await pending;
 
-    _roomManager?.removeListener(_onRoomManagerChanged);
     _roomManager = await RoomManager.createHost(
       port: port,
       userId: userId,
@@ -138,8 +144,12 @@ class RoomService extends ChangeNotifier {
     );
     _hostPort = port;
     _hostedRoomCode = roomCode;
+    _wire(userId);
+  }
+
+  void _wire(String userId) {
     _roomManager!.addListener(_onRoomManagerChanged);
-    _roomManager!.onUnhandledMessage = fileTransferService.handleRoomMessage;
+    _roomManager!.addMessageHandler(fileTransferService.handleRoomMessage);
     fileTransferService.onSendMessage = (msg) => _roomManager?.sendMessage(msg);
     fileTransferService.localUserId = userId;
   }
@@ -151,7 +161,7 @@ class RoomService extends ChangeNotifier {
     required String userName,
     required String roomCode,
   }) async {
-    _roomManager?.removeListener(_onRoomManagerChanged);
+    if (_roomManager != null) disposeRoomManager();
     _roomManager = await RoomManager.createClient(
       host: host,
       port: port,
@@ -160,10 +170,7 @@ class RoomService extends ChangeNotifier {
       deviceId: deviceId,
       roomCode: roomCode,
     );
-    _roomManager!.addListener(_onRoomManagerChanged);
-    _roomManager!.onUnhandledMessage = fileTransferService.handleRoomMessage;
-    fileTransferService.onSendMessage = (msg) => _roomManager?.sendMessage(msg);
-    fileTransferService.localUserId = userId;
+    _wire(userId);
   }
 
   Future<bool> rejoinOwnServer() async {
@@ -183,6 +190,7 @@ class RoomService extends ChangeNotifier {
   }) async {
     if (_roomManager == null || !_roomManager!.isHost) return false;
 
+    _roomManager!.removeListener(_onRoomManagerChanged);
     _roomManager!.addListener(_onRoomManagerChanged);
 
     final newUserId = _generateUserId();
@@ -211,23 +219,42 @@ class RoomService extends ChangeNotifier {
     );
   }
 
+  /// Detaches and disposes the current RoomManager (closing its sockets).
+  /// Must not be called from inside the RoomManager's own notifyListeners;
+  /// [_onRoomManagerChanged] uses a deferred dispose for that.
   void disposeRoomManager() {
-    _unwireFileTransfer();
-    _roomManager?.removeListener(_onRoomManagerChanged);
-    _roomManager?.dispose();
-    _roomManager = null;
+    final rm = _detachRoomManager();
+    if (rm == null) return;
+    rm.dispose();
+    _trackPendingClose(rm.closed);
   }
 
-  void _unwireFileTransfer() {
+  /// Unhooks the current RoomManager and nulls [_roomManager] without
+  /// disposing it.
+  RoomManager? _detachRoomManager() {
+    final rm = _roomManager;
+    if (rm == null) return null;
     fileTransferService.onSendMessage = null;
-    if (_roomManager != null) {
-      _roomManager!.onUnhandledMessage = null;
-    }
+    rm.removeMessageHandler(fileTransferService.handleRoomMessage);
+    rm.removeListener(_onRoomManagerChanged);
+    _roomManager = null;
+    return rm;
+  }
+
+  void _trackPendingClose(Future<void> f) {
+    final prev = _pendingClose;
+    final next = prev == null ? f : Future.wait([prev, f]).then((_) {});
+    _pendingClose = next;
+    next.whenComplete(() {
+      if (identical(_pendingClose, next)) _pendingClose = null;
+    });
   }
 
   void _onRoomManagerChanged() {
-    final hasNoConnection = _roomManager != null && !_roomManager!.hasConnection;
-    if (hasNoConnection || (_roomManager != null && !_roomManager!.isHost && _hostPort != null)) {
+    final rm = _roomManager;
+    if (rm == null) return;
+    final hasNoConnection = !rm.hasConnection;
+    if (hasNoConnection || (!rm.isHost && _hostPort != null)) {
       fileTransferService.stopSharing();
       _hostPort = null;
       _hostedRoomCode = null;
@@ -235,7 +262,14 @@ class RoomService extends ChangeNotifier {
       _isHost = false;
       _roomName = '';
       if (hasNoConnection) {
-        disposeRoomManager();
+        // We are inside rm.notifyListeners(): detach now, dispose later.
+        _detachRoomManager();
+        final closed = Completer<void>();
+        _trackPendingClose(closed.future);
+        scheduleMicrotask(() {
+          rm.dispose();
+          closed.complete(rm.closed);
+        });
       }
     }
     notifyListeners();
@@ -255,12 +289,14 @@ class RoomService extends ChangeNotifier {
     notifyListeners();
   }
 
-  void endRoom() {
-    _unwireFileTransfer();
-    _roomManager?.removeListener(_onRoomManagerChanged);
-    _roomManager?.endRoom();
-    _roomManager?.dispose();
-    _roomManager = null;
+  /// Ends the room. State is reset synchronously; the future completes once
+  /// the server port is released.
+  Future<void> endRoom() {
+    final rm = _detachRoomManager();
+    if (rm != null) {
+      rm.dispose(); // dispose() ends the room (closes clients + server)
+      _trackPendingClose(rm.closed);
+    }
     stopHostAdvertisement();
     fileTransferService.stopSharing();
     fileTransferService.clearPendingMetadata();
@@ -270,5 +306,6 @@ class RoomService extends ChangeNotifier {
     _isHost = false;
     _roomName = '';
     notifyListeners();
+    return _pendingClose ?? Future<void>.value();
   }
 }

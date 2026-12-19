@@ -3,7 +3,7 @@
 // Each "device" is a RoomService with its own storage directory. All sockets
 // run on this machine (host binds 0.0.0.0, clients connect to 127.0.0.1).
 //
-// Tests that expose real bugs are marked `skip: 'BUG: ...'`.
+// Tests that expose real (still open) bugs are marked `skip: 'BUG: ...'`.
 // ignore_for_file: avoid_print
 
 import 'dart:async';
@@ -89,7 +89,7 @@ class Harness {
     for (final d in devices) {
       try {
         if (d.rm?.isHost == true) {
-          d.svc.endRoom();
+          await d.svc.endRoom();
         } else {
           d.svc.disposeRoomManager();
         }
@@ -198,7 +198,7 @@ void main() {
       deviceId: 'dev_bad',
       roomCode: 'WRONG1',
     );
-    bad.onUnhandledMessage = received.add;
+    bad.addMessageHandler(received.add);
 
     await waitUntil(() => received.any((m) => m['type'] == 'JOIN_REJECTED'),
         reason: 'JOIN_REJECTED');
@@ -214,18 +214,15 @@ void main() {
     await h.host();
     final c = await h.client('c', code: 'NOPE99');
     await waitUntil(() => c.rm == null, reason: 'RoomService resets on reject');
-  },
-      skip: 'BUG: same dispose-during-notifyListeners as 3c: in debug builds '
-          'the assertion aborts disposeRoomManager() before _roomManager = '
-          'null, so RoomService keeps a dead RoomManager.');
+    expect(h.flutterErrors, isEmpty);
+  });
 
   // ─────────────────────────────── 3 ───────────────────────────────
   test('3a. client LEAVE_ROOM removes it for everyone', () async {
     final host = await h.host();
     final a = await h.client('a');
     await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
-    // Raw RoomManager (what RoomScreen._leaveRoom calls). Going through
-    // RoomService here trips the dispose-during-notify bug (see 3c).
+    // Raw RoomManager (what RoomScreen._leaveRoom calls).
     final b = await RoomManager.createClient(
         host: '127.0.0.1',
         port: h.port,
@@ -270,13 +267,12 @@ void main() {
     h.flutterErrors.clear();
     a.rm!.leaveRoom();
     await waitUntil(() => a.rm == null, reason: 'a reset');
+    // Dispose is deferred to a microtask; let it run.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
     expect(h.flutterErrors.map((e) => e.exceptionAsString()).toList(),
         isEmpty);
-  },
-      skip: 'BUG: RoomService._onRoomManagerChanged calls disposeRoomManager() '
-          '(-> RoomManager.dispose) from inside RoomManager.notifyListeners; '
-          'ChangeNotifier asserts "dispose() was called during the call to '
-          'notifyListeners()" (debug builds).');
+    await waitUntil(() => _sameUsers([host], 1), reason: 'host back to 1');
+  });
 
   // ─────────────────────────────── 4 ───────────────────────────────
   test('4. same deviceId reconnecting replaces the stale entry', () async {
@@ -475,56 +471,159 @@ void main() {
   }, timeout: const Timeout(Duration(seconds: 60)));
 
   // ─────────────────────────────── 9 ───────────────────────────────
-  test('9. custom message from a client is relayed to other clients',
-      () async {
+  group('9. message dispatcher', () {
+    late Device host, a, b;
+    late List<Map<String, dynamic>> hostGot, aGot, bGot;
+
+    setUp(() async {
+      host = await h.host();
+      a = await h.client('a');
+      b = await h.client('b');
+      await waitUntil(() => _sameUsers([host, a, b], 3), reason: '3 users');
+      hostGot = [];
+      aGot = [];
+      bGot = [];
+      host.rm!.addMessageHandler(hostGot.add);
+      a.rm!.addMessageHandler(aGot.add);
+      b.rm!.addMessageHandler(bGot.add);
+    });
+
+    List<Map<String, dynamic>> of(List<Map<String, dynamic>> l, String t) =>
+        l.where((m) => m['type'] == t).toList();
+
+    test('client message is relayed to other clients and delivered to host '
+        'handlers, stamped with from; not echoed to sender', () async {
+      a.rm!.sendMessage({'type': 'PING_TEST', 'payload': {'n': 1}});
+      await waitUntil(
+          () =>
+              of(hostGot, 'PING_TEST').isNotEmpty &&
+              of(bGot, 'PING_TEST').isNotEmpty,
+          reason: 'host and b receive PING_TEST');
+      expect(of(hostGot, 'PING_TEST').single['from'], 'u_a');
+      expect(of(bGot, 'PING_TEST').single['from'], 'u_a');
+      expect(of(bGot, 'PING_TEST').single['payload']['n'], 1);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(of(aGot, 'PING_TEST'), isEmpty, reason: 'no echo to sender');
+      expect(of(hostGot, 'PING_TEST').length, 1);
+      expect(of(bGot, 'PING_TEST').length, 1);
+    });
+
+    test('host sendMessage reaches all clients and the host\'s own handlers',
+        () async {
+      host.rm!.sendMessage({'type': 'PLAYER_PLAY', 'payload': {'n': 2}});
+      expect(of(hostGot, 'PLAYER_PLAY').single['from'], 'u_host',
+          reason: 'local delivery is synchronous');
+      await waitUntil(
+          () =>
+              of(aGot, 'PLAYER_PLAY').isNotEmpty &&
+              of(bGot, 'PLAYER_PLAY').isNotEmpty,
+          reason: 'host broadcast reaches both clients');
+      expect(of(aGot, 'PLAYER_PLAY').single['from'], 'u_host');
+    });
+
+    test('host hook replies to the sender only and consumes the message',
+        () async {
+      final hookSaw = <String>[];
+      host.rm!.addHostHook((sender, msg) {
+        if (msg['type'] != 'CLOCK_PING') return false;
+        hookSaw.add(sender);
+        host.rm!.sendToClient(sender, {
+          'type': 'CLOCK_PONG',
+          'payload': {'t0': msg['payload']['t0'], 'ts': 42},
+        });
+        return true;
+      });
+
+      a.rm!.sendMessage({'type': 'CLOCK_PING', 'payload': {'t0': 7}});
+      await waitUntil(() => of(aGot, 'CLOCK_PONG').isNotEmpty,
+          reason: 'a gets CLOCK_PONG');
+      expect(of(aGot, 'CLOCK_PONG').single['payload'], {'t0': 7, 'ts': 42});
+      expect(hookSaw, ['u_a']);
+
+      // Not relayed, not delivered locally, and the pong went only to a.
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(of(bGot, 'CLOCK_PING'), isEmpty);
+      expect(of(bGot, 'CLOCK_PONG'), isEmpty);
+      expect(of(hostGot, 'CLOCK_PING'), isEmpty);
+
+      // Messages the hook declines are relayed as usual.
+      a.rm!.sendMessage({'type': 'PLAYER_READY', 'payload': {}});
+      await waitUntil(
+          () =>
+              of(bGot, 'PLAYER_READY').isNotEmpty &&
+              of(hostGot, 'PLAYER_READY').isNotEmpty,
+          reason: 'PLAYER_READY relayed');
+    });
+
+    test('several handlers coexist with file transfer; removal works',
+        () async {
+      final extra = <Map<String, dynamic>>[];
+      final remove = b.rm!.addMessageHandler(extra.add);
+      final f = await h.randomFile('multi.bin', 64 * 1024, seed: 21);
+      final meta = await host.svc.shareFile(f);
+      await waitUntil(() => host.dm.successfulTransfers(meta.fileId) == 2,
+          reason: 'file transfer still works');
+      expect(of(extra, 'FILE_METADATA'), isNotEmpty);
+      expect(of(hostGot, 'FILE_METADATA'), isEmpty,
+          reason: 'host does not get its own FILE_METADATA');
+
+      remove();
+      a.rm!.sendMessage({'type': 'PING_TEST', 'payload': {}});
+      await waitUntil(() => of(bGot, 'PING_TEST').isNotEmpty,
+          reason: 'b main handler gets it');
+      expect(of(extra, 'PING_TEST'), isEmpty);
+    });
+  });
+
+  // ─────────────────────────── 9c. file index ───────────────────────────
+  test('9c. localPathFor: sender -> original path, receivers -> downloaded '
+      'path; waitForFile resolves on download', () async {
     final host = await h.host();
     final a = await h.client('a');
     final b = await h.client('b');
     await waitUntil(() => _sameUsers([host, a, b], 3), reason: '3 users');
 
-    final hostGot = <Map<String, dynamic>>[];
-    final bGot = <Map<String, dynamic>>[];
-    host.rm!.onUnhandledMessage = hostGot.add;
-    b.rm!.onUnhandledMessage = bGot.add;
+    final f = await h.randomFile('track.mp3', 300 * 1024, seed: 5);
+    final hash = _sha(await f.readAsBytes());
+    expect(await a.svc.fileTransferService.localPathFor(hash), isNull);
 
-    a.rm!.sendMessage({'type': 'PING_TEST', 'payload': <String, dynamic>{}});
-    await waitUntil(() => hostGot.any((m) => m['type'] == 'PING_TEST'),
-        reason: 'host receives PING_TEST');
-    expect(await becomes(() => bGot.any((m) => m['type'] == 'PING_TEST')),
-        isTrue,
-        reason: 'other client b should receive PING_TEST');
-  },
-      skip: 'BUG/GAP: RoomManager._onMessage only relays FILE_METADATA / '
-          'FILE_TRANSFER_STATUS; any other type from a client ends at the '
-          "host's onUnhandledMessage (room_manager.dart:419). Needed for "
-          'player sync messages.');
+    final aWait = a.svc.fileTransferService.waitForFile(hash,
+        timeout: const Duration(seconds: 10));
+    final meta = await host.svc.shareFile(f);
+    expect(meta.sha256Hash, hash);
 
-  test('9b. (documenting) custom message: host gets it, other clients do not; '
-      'host -> clients broadcast works', () async {
+    expect(await host.svc.fileTransferService.localPathFor(hash),
+        f.absolute.path);
+    expect(await aWait, File('${a.storage.path}/track.mp3').absolute.path);
+    await waitUntil(() => host.dm.successfulTransfers(meta.fileId) == 2,
+        reason: 'both downloaded');
+    expect(await b.svc.fileTransferService.localPathFor(hash),
+        File('${b.storage.path}/track.mp3').absolute.path);
+
+    // A fresh service finds an existing file by scanning storage.
+    final fresh = Device('fresh', b.storage);
+    expect(await fresh.svc.fileTransferService.localPathFor(hash),
+        endsWith('/track.mp3'));
+    expect(await fresh.svc.fileTransferService.localPathFor('0' * 64),
+        isNull);
+    // ...and already-available files resolve waitForFile immediately.
+    expect(await fresh.svc.fileTransferService.waitForFile(hash),
+        endsWith('/track.mp3'));
+  });
+
+  test('9d. alreadyHas detection indexes the existing file', () async {
     final host = await h.host();
     final a = await h.client('a');
-    final b = await h.client('b');
-    await waitUntil(() => _sameUsers([host, a, b], 3), reason: '3 users');
+    await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+    final f = await h.randomFile('pre.bin', 32 * 1024, seed: 9);
+    final hash = _sha(await f.readAsBytes());
+    await f.copy('${a.storage.path}/renamed.bin');
 
-    final hostGot = <Map<String, dynamic>>[];
-    final aGot = <Map<String, dynamic>>[];
-    final bGot = <Map<String, dynamic>>[];
-    host.rm!.onUnhandledMessage = hostGot.add;
-    a.rm!.onUnhandledMessage = aGot.add;
-    b.rm!.onUnhandledMessage = bGot.add;
-
-    a.rm!.sendMessage({'type': 'PING_TEST', 'payload': {'n': 1}});
-    await waitUntil(() => hostGot.any((m) => m['type'] == 'PING_TEST'),
-        reason: 'host receives PING_TEST');
-    expect(await becomes(() => bGot.isNotEmpty,
-        within: const Duration(milliseconds: 500)), isFalse);
-
-    host.rm!.sendMessage({'type': 'PING_TEST', 'payload': {'n': 2}});
-    await waitUntil(
-        () =>
-            aGot.any((m) => m['payload']['n'] == 2) &&
-            bGot.any((m) => m['payload']['n'] == 2),
-        reason: 'host broadcast reaches both clients');
+    final meta = await host.svc.shareFile(f);
+    await waitUntil(() => host.dm.alreadyHasCount(meta.fileId) == 1,
+        reason: 'a already has it');
+    expect(await a.svc.fileTransferService.localPathFor(hash),
+        endsWith('/renamed.bin'));
   });
 
   // ─────────────────────────────── 10 ──────────────────────────────
@@ -535,31 +634,16 @@ void main() {
     await waitUntil(() => _sameUsers([host, a, b], 3), reason: '3 users');
     final aRm = a.rm!;
 
-    host.svc.endRoom();
+    final closing = host.svc.endRoom();
     expect(host.rm, isNull);
+    await closing;
 
     await waitUntil(() => !aRm.hasConnection,
         reason: 'client a RoomManager.hasConnection false');
     await waitUntil(() => a.rm == null && b.rm == null,
         reason: 'clients RoomService reset');
     expect(a.svc.currentRoom, isNull);
-  },
-      skip: 'BUG: RoomManager.endRoom() only closes the HttpServer and clears '
-          '_clients; upgraded WebSockets are detached from HttpServer so '
-          'close(force: true) does not close them, and they are never '
-          'closed explicitly. Clients stay "connected" indefinitely.');
-
-  test('10a. (documenting) after host endRoom clients still think they are '
-      'connected', () async {
-    final host = await h.host();
-    final a = await h.client('a');
-    await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
-    final aRm = a.rm!;
-    host.svc.endRoom();
-    expect(await becomes(() => !aRm.hasConnection,
-        within: const Duration(seconds: 3)), isFalse);
-    expect(a.rm, same(aRm));
-    expect(aRm.users.length, 2, reason: 'stale member list');
+    expect(h.flutterErrors, isEmpty);
   });
 
   test('10b. re-hosting on the same port right after endRoom succeeds',
@@ -571,17 +655,24 @@ void main() {
           port: h.port, userId: 'u_host', userName: 'Host', roomCode: _code);
     }
     expect(host.rm!.isHost, isTrue);
-  },
-      skip: 'BUG (race): RoomManager.endRoom() does not await '
-          '_server.close(force: true), so an immediate re-bind of the same '
-          'port (RoomService.initHostRoomManager -> endRoom -> createHost) '
-          'intermittently throws SocketException "shared flag to bind()".');
+  });
 
-  test('10c. (documenting) re-hosting the same port works after a short delay',
+  test('10b2. re-hosting with clients connected: clients are dropped, new '
+      'room accepts joins', () async {
+    final host = await h.host();
+    final a = await h.client('a');
+    await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+    await host.svc.initHostRoomManager(
+        port: h.port, userId: 'u_host', userName: 'Host', roomCode: _code);
+    await waitUntil(() => a.rm == null, reason: 'a dropped');
+    final b = await h.client('b');
+    await waitUntil(() => _sameUsers([host, b], 2), reason: 'b joins new room');
+  });
+
+  test('10c. re-hosting the same port right after an awaited endRoom',
       () async {
     final host = await h.host();
-    host.svc.endRoom();
-    await Future<void>.delayed(const Duration(milliseconds: 200));
+    await host.svc.endRoom();
     await host.svc.initHostRoomManager(
         port: h.port, userId: 'u_host', userName: 'Host', roomCode: _code);
     expect(host.rm!.isHost, isTrue);
