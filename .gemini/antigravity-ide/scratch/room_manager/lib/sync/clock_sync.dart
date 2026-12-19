@@ -5,6 +5,14 @@
 /// [ClockSync.addSample]. See docs/PLAYER_PLAN.md section 2.1.
 library;
 
+/// Returns a monotonic clock in ms: a [Stopwatch] anchored to the wall-clock
+/// epoch when this is called, so OS clock changes do not make it jump.
+int Function() monotonicEpochClock() {
+  final epoch = DateTime.now().millisecondsSinceEpoch;
+  final sw = Stopwatch()..start();
+  return () => epoch + sw.elapsedMilliseconds;
+}
+
 /// One ping/pong measurement.
 class ClockSample {
   /// Creates a sample from a ping sent at local [t0], answered with server
@@ -50,7 +58,7 @@ class ClockSync {
     this.rejectFactor = 2.0,
     this.minRejectSlackMs = 5,
     this.maxSampleAgeMs = 60000,
-  }) : nowMs = nowMs ?? _monotonicEpochClock();
+  }) : nowMs = nowMs ?? monotonicEpochClock();
 
   /// Local monotonic clock, in ms.
   final int Function() nowMs;
@@ -70,12 +78,6 @@ class ClockSync {
 
   final List<ClockSample> _samples = [];
   double _offsetMs = 0;
-
-  static int Function() _monotonicEpochClock() {
-    final epoch = DateTime.now().millisecondsSinceEpoch;
-    final sw = Stopwatch()..start();
-    return () => epoch + sw.elapsedMilliseconds;
-  }
 
   /// Whether at least one sample has been accepted.
   bool get isSynced => _samples.isNotEmpty;

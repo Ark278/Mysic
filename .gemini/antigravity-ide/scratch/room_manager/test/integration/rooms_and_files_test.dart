@@ -523,36 +523,38 @@ void main() {
 
     test('host hook replies to the sender only and consumes the message',
         () async {
+      // RoomService also installs the PlaybackHub's hook (CLOCK_*/PLAYER_*),
+      // so this test uses its own message types.
       final hookSaw = <String>[];
       host.rm!.addHostHook((sender, msg) {
-        if (msg['type'] != 'CLOCK_PING') return false;
+        if (msg['type'] != 'TEST_PING') return false;
         hookSaw.add(sender);
         host.rm!.sendToClient(sender, {
-          'type': 'CLOCK_PONG',
+          'type': 'TEST_PONG',
           'payload': {'t0': msg['payload']['t0'], 'ts': 42},
         });
         return true;
       });
 
-      a.rm!.sendMessage({'type': 'CLOCK_PING', 'payload': {'t0': 7}});
-      await waitUntil(() => of(aGot, 'CLOCK_PONG').isNotEmpty,
-          reason: 'a gets CLOCK_PONG');
-      expect(of(aGot, 'CLOCK_PONG').single['payload'], {'t0': 7, 'ts': 42});
+      a.rm!.sendMessage({'type': 'TEST_PING', 'payload': {'t0': 7}});
+      await waitUntil(() => of(aGot, 'TEST_PONG').isNotEmpty,
+          reason: 'a gets TEST_PONG');
+      expect(of(aGot, 'TEST_PONG').single['payload'], {'t0': 7, 'ts': 42});
       expect(hookSaw, ['u_a']);
 
       // Not relayed, not delivered locally, and the pong went only to a.
       await Future<void>.delayed(const Duration(milliseconds: 200));
-      expect(of(bGot, 'CLOCK_PING'), isEmpty);
-      expect(of(bGot, 'CLOCK_PONG'), isEmpty);
-      expect(of(hostGot, 'CLOCK_PING'), isEmpty);
+      expect(of(bGot, 'TEST_PING'), isEmpty);
+      expect(of(bGot, 'TEST_PONG'), isEmpty);
+      expect(of(hostGot, 'TEST_PING'), isEmpty);
 
       // Messages the hook declines are relayed as usual.
-      a.rm!.sendMessage({'type': 'PLAYER_READY', 'payload': {}});
+      a.rm!.sendMessage({'type': 'TEST_OTHER', 'payload': {}});
       await waitUntil(
           () =>
-              of(bGot, 'PLAYER_READY').isNotEmpty &&
-              of(hostGot, 'PLAYER_READY').isNotEmpty,
-          reason: 'PLAYER_READY relayed');
+              of(bGot, 'TEST_OTHER').isNotEmpty &&
+              of(hostGot, 'TEST_OTHER').isNotEmpty,
+          reason: 'TEST_OTHER relayed');
     });
 
     test('several handlers coexist with file transfer; removal works',

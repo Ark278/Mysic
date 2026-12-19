@@ -4,11 +4,24 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import '../models/file_metadata.dart';
 import '../models/room.dart';
+import '../player/playback_hub.dart';
+import '../player/playback_service.dart';
+import '../player/sync_player.dart';
+import '../sync/offset_store.dart';
 import 'file_transfer_service.dart';
 import 'room_manager.dart';
 import 'host_advertisement_service.dart';
 
 class RoomService extends ChangeNotifier {
+  /// [audioBackendFactory] creates the audio engine for each room's
+  /// [PlaybackService] (default: just_audio). [offsetStore] overrides the
+  /// persisted per-device offset (otherwise loaded once, lazily).
+  RoomService({
+    AudioBackend Function()? audioBackendFactory,
+    OffsetStore? offsetStore,
+  }) : _audioBackendFactory = audioBackendFactory ?? JustAudioBackend.new,
+       _offsetStore = offsetStore;
+
   final Map<String, Room> _activeRooms = {};
   Room? _currentRoom;
   bool _isHost = false;
@@ -20,6 +33,29 @@ class RoomService extends ChangeNotifier {
   Future<void>? _pendingClose;
   final HostAdvertisementService _hostService = HostAdvertisementService();
   final FileTransferService fileTransferService = FileTransferService();
+  final AudioBackend Function() _audioBackendFactory;
+  OffsetStore? _offsetStore;
+  Future<OffsetStore>? _offsetStoreLoading;
+  PlaybackHub? _playbackHub;
+  PlaybackService? _playbackService;
+
+  /// The synchronized player for the current room (null when not in one).
+  PlaybackService? get playbackService => _playbackService;
+
+  /// The host's playback authority (null unless hosting).
+  PlaybackHub? get playbackHub => _playbackHub;
+
+  /// The device's manual offset store, loaded once per app.
+  Future<OffsetStore> loadOffsetStore() {
+    final existing = _offsetStore;
+    if (existing != null) return Future.value(existing);
+    return _offsetStoreLoading ??= OffsetStore.load()
+        .catchError((Object e) {
+          debugPrint('[ROOM SERVICE] Offset store unavailable ($e); using 0');
+          return OffsetStore(persistence: _MemoryOffsetPersistence());
+        })
+        .then((store) => _offsetStore ??= store);
+  }
 
   Map<String, Room> get activeRooms => Map.unmodifiable(_activeRooms);
   Room? get currentRoom => _currentRoom;
@@ -144,14 +180,42 @@ class RoomService extends ChangeNotifier {
     );
     _hostPort = port;
     _hostedRoomCode = roomCode;
-    _wire(userId);
+    _wire(userId, host: true);
   }
 
-  void _wire(String userId) {
-    _roomManager!.addListener(_onRoomManagerChanged);
-    _roomManager!.addMessageHandler(fileTransferService.handleRoomMessage);
+  void _wire(String userId, {required bool host}) {
+    final rm = _roomManager!;
+    rm.addListener(_onRoomManagerChanged);
+    rm.addMessageHandler(fileTransferService.handleRoomMessage);
     fileTransferService.onSendMessage = (msg) => _roomManager?.sendMessage(msg);
     fileTransferService.localUserId = userId;
+
+    // Handlers must be registered synchronously, before the first PLAYER_STATE
+    // or CLOCK_PONG can arrive.
+    final hub = host ? PlaybackHub(roomManager: rm) : null;
+    final playback = PlaybackService(
+      roomManager: rm,
+      files: fileTransferService,
+      backend: _audioBackendFactory(),
+      hub: hub,
+      offsetStore: _offsetStore,
+    );
+    _playbackHub = hub;
+    _playbackService = playback;
+    if (_offsetStore == null) {
+      loadOffsetStore().then((store) {
+        if (identical(_playbackService, playback)) {
+          playback.attachOffsetStore(store);
+        }
+      });
+    }
+  }
+
+  void _disposePlayback() {
+    _playbackService?.dispose();
+    _playbackHub?.dispose();
+    _playbackService = null;
+    _playbackHub = null;
   }
 
   Future<void> initClientRoomManager({
@@ -170,7 +234,7 @@ class RoomService extends ChangeNotifier {
       deviceId: deviceId,
       roomCode: roomCode,
     );
-    _wire(userId);
+    _wire(userId, host: false);
   }
 
   Future<bool> rejoinOwnServer() async {
@@ -234,6 +298,7 @@ class RoomService extends ChangeNotifier {
   RoomManager? _detachRoomManager() {
     final rm = _roomManager;
     if (rm == null) return null;
+    _disposePlayback();
     fileTransferService.onSendMessage = null;
     rm.removeMessageHandler(fileTransferService.handleRoomMessage);
     rm.removeListener(_onRoomManagerChanged);
@@ -308,4 +373,14 @@ class RoomService extends ChangeNotifier {
     notifyListeners();
     return _pendingClose ?? Future<void>.value();
   }
+}
+
+class _MemoryOffsetPersistence implements OffsetPersistence {
+  final Map<String, int> _values = {};
+
+  @override
+  Future<int?> read(String key) async => _values[key];
+
+  @override
+  Future<void> write(String key, int value) async => _values[key] = value;
 }
