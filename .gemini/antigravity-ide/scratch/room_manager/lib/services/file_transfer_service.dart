@@ -17,6 +17,7 @@ class FileTransferService extends ChangeNotifier {
   FileMetadata? _sharedFileMetadata;
 
   FileMetadata? _pendingMetadata;
+  FileMetadata? _lastAvailableMetadata;
   final DownloadManager _downloadManager = DownloadManager();
 
   void Function(Map<String, dynamic> message)? onSendMessage;
@@ -38,6 +39,10 @@ class FileTransferService extends ChangeNotifier {
   DownloadManager get downloadManager => _downloadManager;
   FileMetadata? get sharedFileMetadata => _sharedFileMetadata;
   FileMetadata? get pendingMetadata => _pendingMetadata;
+
+  /// The most recent file that is on this device: shared from here, finished
+  /// downloading, or announced by another member and already present.
+  FileMetadata? get lastAvailableMetadata => _lastAvailableMetadata;
   int? get transferPort => _transferPort;
   bool get isSharing => _fileServer != null;
   bool get hasPendingMetadata => _pendingMetadata != null;
@@ -192,6 +197,7 @@ class FileTransferService extends ChangeNotifier {
       authToken: authToken,
     );
 
+    _lastAvailableMetadata = _sharedFileMetadata;
     final jsonPayload = _sharedFileMetadata!.toJson();
     print('[METADATA SENT]');
     print('  JSON: $jsonPayload');
@@ -468,6 +474,7 @@ class FileTransferService extends ChangeNotifier {
 
       _downloadManager.completeTask(metadata.fileId);
       _indexFile(metadata.sha256Hash, File(finalPath).absolute.path);
+      _lastAvailableMetadata = metadata;
       _sendTransferStatus(metadata, true, null);
       notifyListeners();
 
@@ -579,6 +586,8 @@ class FileTransferService extends ChangeNotifier {
     final exists = await fileExistsLocally(metadata.sha256Hash);
     if (exists) {
       print('[AUTO DOWNLOAD SKIP] File already exists locally (SHA256 match)');
+      _lastAvailableMetadata = metadata;
+      notifyListeners();
       _sendTransferStatus(metadata, true, null, alreadyHas: true);
       return;
     }

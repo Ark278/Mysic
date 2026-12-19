@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../services/room_service.dart';
 import '../services/download_manager.dart';
+import '../widgets/player_panel.dart';
 import '../widgets/room_state_provider.dart';
 import 'file_picker_screen.dart';
 
@@ -103,6 +104,7 @@ class _RoomScreenState extends State<RoomScreen> {
     }
 
     final dm = _roomService.fileTransferService.downloadManager;
+    final playback = _roomService.playbackService;
 
     return Scaffold(
       appBar: AppBar(
@@ -182,6 +184,23 @@ class _RoomScreenState extends State<RoomScreen> {
                   ),
                 ),
                 const SizedBox(height: 20),
+
+                // Synchronized player
+                if (playback != null) ...[
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: MediaQuery.of(context).size.height * 0.45,
+                    ),
+                    child: SingleChildScrollView(
+                      child: PlayerPanel(
+                        playback: playback,
+                        files: _roomService.fileTransferService,
+                        loadOffsetStore: _roomService.loadOffsetStore,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                ],
 
                 // Members Header
                 Row(
