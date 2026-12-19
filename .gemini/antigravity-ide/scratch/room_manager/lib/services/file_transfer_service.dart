@@ -11,10 +11,69 @@ import 'package:path_provider/path_provider.dart';
 import '../models/file_metadata.dart';
 import 'download_manager.dart';
 
+/// Streams [file] through sha256 without loading it into memory.
+Future<String> sha256OfFile(File file) async =>
+    (await sha256.bind(file.openRead()).first).toString();
+
+/// One file this device is offering to the room.
+class _Share {
+  _Share(this.file, this.metadata);
+  final File file;
+  final FileMetadata metadata;
+  String get token => metadata.authToken!;
+
+  /// Responses currently streaming this file.
+  final Set<HttpResponse> inFlight = {};
+}
+
+/// One download this device is running.
+class _Download {
+  _Download(this.metadata);
+  final FileMetadata metadata;
+  HttpClient? client;
+  bool cancelled = false;
+}
+
+class _DigestSink implements Sink<Digest> {
+  Digest? value;
+  @override
+  void add(Digest data) => value = data;
+  @override
+  void close() {}
+}
+
+class _CancelledException implements Exception {
+  @override
+  String toString() => 'Download cancelled';
+}
+
+/// Shares files with the room over HTTP and downloads files others share.
+///
+/// Every share is a separate transfer identified by its transfer id
+/// ([FileMetadata.transferId], the same value as `fileId`). One long-lived
+/// HTTP server per device (started on the first share) serves every active
+/// share at `/<transferId>?token=<token>`; an unknown or revoked id gets 404
+/// and a wrong token 403. Receivers track each transfer separately, so
+/// several files can download at once.
 class FileTransferService extends ChangeNotifier {
   HttpServer? _fileServer;
-  int? _transferPort;
-  FileMetadata? _sharedFileMetadata;
+  Future<HttpServer>? _starting;
+
+  /// Active shares by transfer id, in the order they were shared.
+  final Map<String, _Share> _shares = {};
+
+  /// Every transfer id this device has shared (active or revoked), so
+  /// transfer statuses for them are still recorded.
+  final Set<String> _myTransferIds = {};
+
+  /// Downloads in progress, by transfer id.
+  final Map<String, _Download> _downloads = {};
+
+  /// Metadata of every transfer announced to this device, by transfer id.
+  final Map<String, FileMetadata> _received = {};
+
+  /// Final save paths taken by downloads in progress.
+  final Set<String> _reservedPaths = {};
 
   FileMetadata? _pendingMetadata;
   FileMetadata? _lastAvailableMetadata;
@@ -22,9 +81,10 @@ class FileTransferService extends ChangeNotifier {
 
   void Function(Map<String, dynamic> message)? onSendMessage;
 
-  String? _senderUserId;
-  String? _localUserId;
+  /// This device's user id, sent as `receiverUserId` in transfer statuses.
+  String? localUserId;
   String? _customStoragePath;
+  bool _disposed = false;
 
   /// sha256 -> local path of a file with that content (the original file for
   /// a sender, the downloaded file for a receiver).
@@ -37,24 +97,44 @@ class FileTransferService extends ChangeNotifier {
   Stream<String> get fileAvailable => _fileAvailable.stream;
 
   DownloadManager get downloadManager => _downloadManager;
-  FileMetadata? get sharedFileMetadata => _sharedFileMetadata;
+
+  /// The most recent active share, or null when nothing is shared.
+  FileMetadata? get sharedFileMetadata =>
+      _shares.isEmpty ? null : _shares.values.last.metadata;
+
+  /// Every active share, oldest first.
+  List<FileMetadata> get activeShares =>
+      _shares.values.map((s) => s.metadata).toList(growable: false);
+
+  /// True while [transferId] is being shared from this device.
+  bool isSharingTransfer(String transferId) => _shares.containsKey(transferId);
+
+  /// Transfer ids being downloaded right now.
+  Set<String> get activeDownloadIds => Set.unmodifiable(_downloads.keys);
+
+  /// Metadata announced for [transferId] (by another device), if any.
+  FileMetadata? receivedMetadata(String transferId) => _received[transferId];
+
   FileMetadata? get pendingMetadata => _pendingMetadata;
 
   /// The most recent file that is on this device: shared from here, finished
   /// downloading, or announced by another member and already present.
   FileMetadata? get lastAvailableMetadata => _lastAvailableMetadata;
-  int? get transferPort => _transferPort;
-  bool get isSharing => _fileServer != null;
+  int? get transferPort => _fileServer?.port;
+  bool get isSharing => _shares.isNotEmpty;
   bool get hasPendingMetadata => _pendingMetadata != null;
-  String? get senderUserId => _senderUserId;
-  String? get localUserId => _localUserId;
-  String? get customStoragePath => _customStoragePath;
 
-  set localUserId(String? id) => _localUserId = id;
+  /// The sender of the most recent active share (this device's user).
+  String? get senderUserId => sharedFileMetadata?.senderUserId;
+  String? get customStoragePath => _customStoragePath;
 
   set customStoragePath(String? path) {
     _customStoragePath = path;
-    notifyListeners();
+    _notify();
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
   }
 
   Future<Directory> getStorageDirectory() async {
@@ -93,7 +173,8 @@ class FileTransferService extends ChangeNotifier {
   }
 
   /// Local path of a file whose content hash is [sha256Hash], or null.
-  /// Uses the in-memory index first, then scans the storage directory.
+  /// Uses the in-memory index first, then scans the storage directory
+  /// (hashing only files not indexed yet).
   Future<String?> localPathFor(String sha256Hash) async {
     final known = _pathByHash[sha256Hash];
     if (known != null) {
@@ -104,9 +185,13 @@ class FileTransferService extends ChangeNotifier {
     if (!await dir.exists()) return null;
     final indexedPaths = _pathByHash.values.toSet();
     await for (final entity in dir.list()) {
-      if (entity is! File || indexedPaths.contains(entity.path)) continue;
+      if (entity is! File ||
+          indexedPaths.contains(entity.path) ||
+          entity.path.endsWith('.part')) {
+        continue;
+      }
       try {
-        final hash = sha256.convert(await entity.readAsBytes()).toString();
+        final hash = await sha256OfFile(entity);
         _indexFile(hash, entity.path);
         if (hash == sha256Hash) return entity.path;
       } catch (_) {}
@@ -137,151 +222,178 @@ class FileTransferService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    for (final d in _downloads.values) {
+      d.cancelled = true;
+      d.client?.close(force: true);
+    }
+    _fileServer?.close(force: true);
+    _fileServer = null;
     _fileAvailable.close();
     super.dispose();
   }
 
-  String _generateFileId() {
+  String _randomHex(int length) {
     final random = Random.secure();
-    return List.generate(16, (_) => random.nextInt(16).toRadixString(16)).join();
+    return List.generate(length, (_) => random.nextInt(16).toRadixString(16))
+        .join();
   }
 
+  // ───────────────────────────── sender ─────────────────────────────
+
+  Future<HttpServer> _ensureServer() {
+    final running = _fileServer;
+    if (running != null) return Future.value(running);
+    return _starting ??= () async {
+      try {
+        final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
+        server.listen(_handleRequest);
+        _fileServer = server;
+        print('[FILE SERVER] Started on port ${server.port}');
+        return server;
+      } finally {
+        _starting = null;
+      }
+    }();
+  }
+
+  /// Shares [file] with the room as a new transfer. Earlier shares stay
+  /// available (and their downloads keep running) until [stopShare] or
+  /// [stopSharing].
   Future<FileMetadata> shareFile({
     required File file,
     required String senderUserId,
     required String senderName,
     String? senderIp,
   }) async {
-    await _closeFileServer();
-
-    final fileId = _generateFileId();
-    final bytes = await file.readAsBytes();
-    final hash = sha256.convert(bytes).toString();
-    final fileSize = bytes.length;
+    final hash = await sha256OfFile(file);
+    final fileSize = await file.length();
     final fileName = file.uri.pathSegments.last;
+    final server = await _ensureServer();
 
-    final String authToken = _generateFileId(); // reuse secure file ID generator for token
-
-    _fileServer = await HttpServer.bind(InternetAddress.anyIPv4, 0);
-    _transferPort = _fileServer!.port;
-
-    print('═══════════════════════════════════════════════');
-    print('[FILE SERVER] Started');
-    print('[FILE SERVER] Sender userId: $senderUserId');
-    print('[FILE SERVER] Sender name: $senderName');
-    print('[FILE SERVER] Sender IP: $senderIp');
-    print('[FILE SERVER] Bound address: ${_fileServer!.address.address}');
-    print('[FILE SERVER] Port: ${_fileServer!.port}');
-    print('[FILE SERVER] File: $fileName');
-    print('[FILE SERVER] Size: $fileSize bytes');
-    print('[FILE SERVER] SHA256: $hash');
-    print('═══════════════════════════════════════════════');
-
-    _fileServer!.listen((request) {
-      _serveFile(request, file, authToken);
-    });
-
-    _indexFile(hash, file.absolute.path);
-
-    _senderUserId = senderUserId;
-
-    _sharedFileMetadata = FileMetadata(
-      fileId: fileId,
+    final metadata = FileMetadata(
+      fileId: _randomHex(16),
       fileName: fileName,
       fileSize: fileSize,
       sha256Hash: hash,
-      transferPort: _transferPort!,
+      transferPort: server.port,
       senderUserId: senderUserId,
       senderName: senderName,
       senderIp: senderIp,
-      authToken: authToken,
+      authToken: _randomHex(32),
     );
+    _shares[metadata.transferId] = _Share(file, metadata);
+    _myTransferIds.add(metadata.transferId);
 
-    _lastAvailableMetadata = _sharedFileMetadata;
-    final jsonPayload = _sharedFileMetadata!.toJson();
-    print('[METADATA SENT]');
-    print('  JSON: $jsonPayload');
-    print('  senderIp: ${jsonPayload['senderIp']}');
-    print('  transferPort: ${jsonPayload['transferPort']}');
+    print('[FILE SHARE] transferId=${metadata.transferId} file=$fileName '
+        'size=$fileSize sha256=$hash port=${server.port} senderIp=$senderIp');
+
+    _indexFile(hash, file.absolute.path);
+    _lastAvailableMetadata = metadata;
 
     onSendMessage?.call({
       'type': 'FILE_METADATA',
-      'payload': jsonPayload,
+      'payload': metadata.toJson(),
     });
 
-    notifyListeners();
-    return _sharedFileMetadata!;
+    _notify();
+    return metadata;
   }
 
-  void _serveFile(HttpRequest request, File file, String authToken) {
-    final clientIp = request.connectionInfo?.remoteAddress.address ?? 'unknown';
-    print('[SERVER REQUEST]');
-    print('  Client: $clientIp');
-    print('  URI: ${request.uri}');
-
+  void _handleRequest(HttpRequest request) {
+    final response = request.response;
+    final segments = request.uri.pathSegments.where((s) => s.isNotEmpty);
     final token = request.uri.queryParameters['token'];
-    if (token != authToken) {
-      print('[SERVER REQUEST REJECTED] Invalid or missing token: $token');
-      request.response.statusCode = HttpStatus.forbidden;
-      request.response.write('Forbidden: Invalid download token');
-      request.response.close();
-      return;
+    _Share? share;
+    if (segments.length == 1) {
+      share = _shares[segments.first];
+    } else if (segments.isEmpty && token != null) {
+      // Legacy receivers request `/?token=...`.
+      for (final s in _shares.values) {
+        if (s.token == token) share = s;
+      }
     }
 
-    final length = file.lengthSync();
-    request.response.headers.set('Content-Type', 'application/octet-stream');
-    request.response.headers.set(
-      'Content-Disposition',
-      'attachment; filename="${file.uri.pathSegments.last}"',
-    );
-    request.response.headers.set('Content-Length', length.toString());
-    request.response.headers.set('Accept-Ranges', 'bytes');
-
-    request.response.statusCode = HttpStatus.ok;
-    request.response.done.then((_) {
-      print('[SERVER RESPONSE]');
-      print('  Status: ${request.response.statusCode}');
-      print('  Content-Length: $length');
-    }).catchError((Object e, StackTrace s) {
-      print('[SERVER RESPONSE ERROR]');
-      print('  Error: $e');
-      print('  Stack: $s');
-    });
-
-    file.openRead().pipe(request.response).catchError((Object e, StackTrace s) {
-      print('[SERVER PIPE ERROR]');
-      print('  Error: $e');
-      print('  Stack: $s');
-    });
+    if (share == null) {
+      print('[FILE SERVER] 404 ${request.uri.path}');
+      response.statusCode = HttpStatus.notFound;
+      response.write('Not found: unknown or revoked transfer');
+      response.close().catchError((_) {});
+      return;
+    }
+    if (token != share.token) {
+      print('[FILE SERVER] 403 ${request.uri.path}');
+      response.statusCode = HttpStatus.forbidden;
+      response.write('Forbidden: Invalid download token');
+      response.close().catchError((_) {});
+      return;
+    }
+    _serveShare(share, response);
   }
 
+  Future<void> _serveShare(_Share share, HttpResponse response) async {
+    share.inFlight.add(response);
+    try {
+      final length = await share.file.length();
+      response.headers
+        ..set(HttpHeaders.contentTypeHeader, 'application/octet-stream')
+        ..set('Content-Disposition',
+            'attachment; filename="${share.metadata.fileName}"')
+        ..contentLength = length;
+      response.statusCode = HttpStatus.ok;
+      await response.addStream(share.file.openRead());
+      await response.close();
+    } catch (e) {
+      print('[FILE SERVER] transfer ${share.metadata.transferId} ended: $e');
+    } finally {
+      share.inFlight.remove(response);
+    }
+  }
+
+  /// Revokes the share [transferId]: new requests get 404 and downloads in
+  /// progress are cut off (receivers report a failure).
+  Future<void> stopShare(String transferId) async {
+    final share = _shares.remove(transferId);
+    if (share == null) return;
+    print('[FILE SHARE] revoked $transferId');
+    for (final response in share.inFlight.toList()) {
+      // Destroys the connection on the next tick.
+      response.deadline = Duration.zero;
+    }
+    _notify();
+  }
+
+  /// Stops every share and the file server.
   Future<void> stopSharing() async {
-    await _closeFileServer();
-    _sharedFileMetadata = null;
-    _transferPort = null;
-    _senderUserId = null;
-    notifyListeners();
+    _shares.clear();
+    HttpServer? server = _fileServer;
+    if (server == null && _starting != null) {
+      try {
+        server = await _starting;
+      } catch (_) {}
+    }
+    _fileServer = null;
+    await server?.close(force: true);
+    _notify();
   }
 
-  Future<void> _closeFileServer() async {
-    await _fileServer?.close(force: true);
-    _fileServer = null;
-  }
+  // ──────────────────────────── receiver ────────────────────────────
 
   void receiveMetadata(FileMetadata metadata) {
-    print('[METADATA RECEIVED]');
-    print('  JSON: ${metadata.toJson()}');
-    print('  senderIp: ${metadata.senderIp}');
-    print('  transferPort: ${metadata.transferPort}');
+    print('[METADATA RECEIVED] ${metadata.toJson()}');
+    _received[metadata.transferId] = metadata;
     _pendingMetadata = metadata;
-    notifyListeners();
+    _notify();
   }
 
   void clearPendingMetadata() {
     _pendingMetadata = null;
-    notifyListeners();
+    _notify();
   }
 
+  /// A free path in storage for [metadata]'s file: `name.ext`, or
+  /// `name (1).ext`, `name (2).ext`... when that name is taken by another
+  /// file or by a download in progress.
   Future<String> _savePathFor(FileMetadata metadata) async {
     final dir = await getStorageDirectory();
     String cleanFileName = metadata.fileName
@@ -292,7 +404,18 @@ class FileTransferService extends ChangeNotifier {
     if (cleanFileName.isEmpty) {
       cleanFileName = 'unnamed_file_${metadata.fileId}';
     }
-    return '${dir.path}/$cleanFileName';
+    final dot = cleanFileName.lastIndexOf('.');
+    final stem = dot > 0 ? cleanFileName.substring(0, dot) : cleanFileName;
+    final ext = dot > 0 ? cleanFileName.substring(dot) : '';
+    var candidate = '${dir.path}/$cleanFileName';
+    for (var i = 1;
+        _reservedPaths.contains(candidate) ||
+            await FileSystemEntity.type(candidate) !=
+                FileSystemEntityType.notFound;
+        i++) {
+      candidate = '${dir.path}/$stem ($i)$ext';
+    }
+    return candidate;
   }
 
   Future<bool> fileExistsLocally(String sha256Hash) async =>
@@ -304,41 +427,39 @@ class FileTransferService extends ChangeNotifier {
     if (type == null || payload == null) return;
 
     if (type == 'FILE_METADATA') {
-      print('[HANDLE ROOM MESSAGE] type=FILE_METADATA');
       try {
         final metadata = FileMetadata.fromJson(payload);
+        if (_myTransferIds.contains(metadata.transferId)) return;
         receiveMetadata(metadata);
         _autoDownloadIfNeeded(metadata);
       } catch (e, s) {
-        print('[HANDLE ROOM MESSAGE ERROR]');
-        print('  Error: $e');
-        print('  Stack: $s');
+        print('[HANDLE ROOM MESSAGE ERROR] $e\n$s');
       }
     } else if (type == 'FILE_TRANSFER_STATUS') {
-      print('[HANDLE ROOM MESSAGE] type=FILE_TRANSFER_STATUS');
-      final fileId = payload['fileId'] as String?;
+      final transferId =
+          (payload['transferId'] ?? payload['fileId']) as String?;
+      if (transferId == null) return;
+      if (!_myTransferIds.contains(transferId)) {
+        // Not one of this device's shares.
+        return;
+      }
       final success = payload['success'] as bool? ?? false;
       final error = payload['error'] as String?;
-      final senderUserId = payload['senderUserId'] as String?;
-      final receiverUserId = payload['receiverUserId'] as String?;
+      final receiverUserId = payload['receiverUserId'] as String? ??
+          payload['senderUserId'] as String? ??
+          'unknown';
       final alreadyHas = payload['alreadyHas'] as bool? ?? false;
-
-      if (fileId != null && senderUserId != null) {
-        if (senderUserId != _senderUserId) {
-          print('  Ignoring — this device is not the sender (ours=$_senderUserId)');
-        } else {
-          print('  Transfer result: fileId=$fileId success=$success error=$error alreadyHas=$alreadyHas');
-          _downloadManager.recordTransferResult(TransferResult(
-            receiverUserId: receiverUserId ?? senderUserId,
-            receiverName: receiverUserId ?? senderUserId,
-            fileId: fileId,
-            success: success,
-            alreadyHas: alreadyHas,
-            error: error,
-          ));
-          notifyListeners();
-        }
-      }
+      print('[TRANSFER STATUS] transferId=$transferId from=$receiverUserId '
+          'success=$success alreadyHas=$alreadyHas error=$error');
+      _downloadManager.recordTransferResult(TransferResult(
+        receiverUserId: receiverUserId,
+        receiverName: receiverUserId,
+        fileId: transferId,
+        success: success,
+        alreadyHas: alreadyHas,
+        error: error,
+      ));
+      _notify();
     }
   }
 
@@ -352,158 +473,141 @@ class FileTransferService extends ChangeNotifier {
       );
       print('[CONNECTION TEST] SUCCESS: Connected to $host:$port');
       socket.destroy();
-    } on SocketException catch (e) {
-      print('[CONNECTION TEST] FAILED: SocketException');
-      print('  Message: ${e.message}');
-      print('  OS Error: ${e.osError}');
-      print('  Address: ${e.address}');
-      print('  Port: ${e.port}');
-    } on TimeoutException catch (e) {
-      print('[CONNECTION TEST] FAILED: Timeout');
-      print('  Duration: ${e.duration}');
-      print('  Message: ${e.message}');
-    } on HttpException catch (e) {
-      print('[CONNECTION TEST] FAILED: HttpException');
-      print('  Message: ${e.message}');
-      print('  URI: ${e.uri}');
-    } catch (e, s) {
-      print('[CONNECTION TEST] FAILED: Unexpected error');
-      print('  Type: ${e.runtimeType}');
-      print('  Error: $e');
-      print('  Stack: $s');
+    } catch (e) {
+      print('[CONNECTION TEST] FAILED: ${e.runtimeType}: $e');
     }
   }
 
+  /// The URL a receiver fetches [metadata]'s file from on [host].
+  static Uri downloadUri(String host, FileMetadata metadata) => Uri(
+        scheme: 'http',
+        host: host,
+        port: metadata.transferPort,
+        pathSegments: [metadata.transferId],
+        queryParameters: {
+          if (metadata.authToken != null) 'token': metadata.authToken!,
+        },
+      );
+
+  /// Downloads [metadata]'s file from [host]. Does nothing if that transfer
+  /// is already downloading. Never throws: failures are recorded on the
+  /// task and reported to the sender.
   Future<void> startDownload({
     required String host,
     required FileMetadata metadata,
     String? savePath,
   }) async {
-    savePath ??= await _savePathFor(metadata);
-    final finalPath = savePath;
+    final id = metadata.transferId;
+    if (_downloads.containsKey(id)) {
+      print('[DOWNLOAD] $id already in progress');
+      return;
+    }
+    final download = _Download(metadata);
+    _downloads[id] = download;
+    _received.putIfAbsent(id, () => metadata);
 
-    print('═══════════════════════════════════════════════');
-    print('[DOWNLOAD START]');
-    print('  Host: $host');
-    print('  Port: ${metadata.transferPort}');
-    print('  File: ${metadata.fileName}');
-    print('  Size: ${metadata.fileSize} bytes');
-    print('  Save path: $finalPath');
-    print('  Expected SHA256: ${metadata.sha256Hash}');
-    print('═══════════════════════════════════════════════');
-
-    final downloadStart = DateTime.now();
-
-    final task = DownloadTask(
-      fileId: metadata.fileId,
+    final startTime = DateTime.now();
+    _downloadManager.addTask(DownloadTask(
+      fileId: id,
       fileName: metadata.fileName,
       totalBytes: metadata.fileSize,
-      startTime: downloadStart,
-    );
-    _downloadManager.addTask(task);
-    _pendingMetadata = null;
+      startTime: startTime,
+    ));
+    if (_pendingMetadata?.transferId == id) _pendingMetadata = null;
 
+    String? finalPath;
+    File? partFile;
     try {
-      _downloadManager.markDownloading(metadata.fileId);
-      notifyListeners();
+      finalPath = savePath ?? await _savePathFor(metadata);
+      _reservedPaths.add(finalPath);
+      partFile = File('$finalPath.part');
+      _downloadManager.markDownloading(id);
+      _notify();
 
-      final tokenQuery = metadata.authToken != null ? '?token=${metadata.authToken}' : '';
-      final url = 'http://$host:${metadata.transferPort}/$tokenQuery';
-      print('[HTTP REQUEST] $url');
+      final uri = downloadUri(host, metadata);
+      print('[DOWNLOAD START] $id ${metadata.fileName} '
+          '(${metadata.fileSize} bytes) from $uri -> $finalPath');
 
-      final client = HttpClient();
-      HttpClientRequest request;
-      try {
-        request = await client.getUrl(Uri.parse(url));
-      } catch (e, s) {
-        print('[HTTP REQUEST ERROR] Failed to create request');
-        print('  URL: $url');
-        print('  Error: $e');
-        print('  Type: ${e.runtimeType}');
-        print('  Stack: $s');
-        rethrow;
-      }
-
-      HttpClientResponse response;
-      try {
-        response = await request.close();
-      } catch (e, s) {
-        print('[HTTP CLOSE ERROR] Failed to close request / receive response');
-        print('  URL: $url');
-        print('  Error: $e');
-        print('  Type: ${e.runtimeType}');
-        print('  Stack: $s');
-        rethrow;
-      }
-
-      print('[DOWNLOAD RESPONSE]');
-      print('  Status: ${response.statusCode}');
-      print('  Content-Length: ${response.contentLength}');
-      print('  Headers: ${response.headers}');
-
+      if (download.cancelled) throw _CancelledException();
+      final client = download.client = HttpClient();
+      final request = await client.getUrl(uri);
+      final response = await request.close();
       if (response.statusCode != HttpStatus.ok) {
-        print('[DOWNLOAD FAILED] HTTP ${response.statusCode}');
-        client.close(force: true);
-        throw HttpException(
-          'Server returned HTTP ${response.statusCode}',
-          uri: Uri.parse(url),
-        );
+        throw HttpException('Server returned HTTP ${response.statusCode}',
+            uri: uri);
       }
 
-      try {
-        await _saveResponseToFile(
-          response: response,
-          savePath: finalPath,
-          fileId: metadata.fileId,
-          expectedHash: metadata.sha256Hash,
-        );
-      } catch (e, s) {
-        print('[SAVE TO FILE ERROR]');
-        print('  Error: $e');
-        print('  Type: ${e.runtimeType}');
-        print('  Stack: $s');
-        client.close(force: true);
-        rethrow;
-      }
+      await _saveResponseToFile(
+        response: response,
+        partFile: partFile,
+        download: download,
+      );
+      if (download.cancelled) throw _CancelledException();
+      await partFile.rename(finalPath);
 
-      client.close(force: true);
-
-      final elapsed = DateTime.now().difference(downloadStart);
-      final task = _downloadManager.getTask(metadata.fileId);
-      if (task != null) task.elapsed = elapsed;
-
-      _downloadManager.completeTask(metadata.fileId);
+      final task = _downloadManager.getTask(id);
+      if (task != null) task.elapsed = DateTime.now().difference(startTime);
+      _downloadManager.completeTask(id);
       _indexFile(metadata.sha256Hash, File(finalPath).absolute.path);
       _lastAvailableMetadata = metadata;
       _sendTransferStatus(metadata, true, null);
-      notifyListeners();
-
-      print('[DOWNLOAD COMPLETED]');
-      print('  File saved to: $finalPath');
-      print('  Hash verification: passed');
-      print('  Time taken: ${elapsed.inMilliseconds}ms');
-    } catch (e, s) {
-      print('[DOWNLOAD FAILED]');
-      print('  Error: $e');
-      print('  Type: ${e.runtimeType}');
-      print('  Stack: $s');
-      print('  Host: $host');
-      print('  Port: ${metadata.transferPort}');
-
-      _downloadManager.failTask(metadata.fileId, e.toString());
-      _sendTransferStatus(metadata, false, e.toString());
-      notifyListeners();
+      print('[DOWNLOAD COMPLETED] $id -> $finalPath');
+    } catch (e) {
+      final cancelled = download.cancelled;
+      print('[DOWNLOAD ${cancelled ? 'CANCELLED' : 'FAILED'}] $id: $e');
+      try {
+        if (partFile != null && await partFile.exists()) {
+          await partFile.delete();
+        }
+      } catch (_) {}
+      final error = cancelled ? 'Download cancelled' : e.toString();
+      if (cancelled) {
+        _downloadManager.cancelTask(id);
+      } else {
+        _downloadManager.failTask(id, error);
+      }
+      _sendTransferStatus(metadata, false, error);
+    } finally {
+      download.client?.close(force: true);
+      if (finalPath != null) _reservedPaths.remove(finalPath);
+      _downloads.remove(id);
+      _notify();
     }
   }
 
-  void _sendTransferStatus(FileMetadata metadata, bool success, String? error, {bool alreadyHas = false}) {
-    print('[SEND TRANSFER STATUS] fileId=${metadata.fileId} success=$success error=$error alreadyHas=$alreadyHas');
+  /// Aborts the download of [transferId]: closes the HTTP request, deletes
+  /// the partial file, marks the task cancelled and tells the sender.
+  /// Completes once the download has wound down.
+  Future<void> cancelDownload(String transferId) async {
+    final download = _downloads[transferId];
+    if (download == null) return;
+    download.cancelled = true;
+    download.client?.close(force: true);
+    final sw = Stopwatch()..start();
+    while (_downloads[transferId] == download &&
+        sw.elapsed < const Duration(seconds: 10)) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  }
+
+  /// Downloads [transferId] again (after a failure or cancel). Does nothing
+  /// if it is downloading now or this device never received its metadata.
+  Future<void> retryDownload(String transferId) async {
+    final metadata = _received[transferId];
+    if (metadata == null || _downloads.containsKey(transferId)) return;
+    await startDownload(
+        host: metadata.senderIp ?? '127.0.0.1', metadata: metadata);
+  }
+
+  void _sendTransferStatus(FileMetadata metadata, bool success, String? error,
+      {bool alreadyHas = false}) {
     onSendMessage?.call({
       'type': 'FILE_TRANSFER_STATUS',
       'payload': {
         'fileId': metadata.fileId,
+        'transferId': metadata.transferId,
         'senderUserId': metadata.senderUserId,
-        'receiverUserId': _localUserId,
+        'receiverUserId': localUserId,
         'success': success,
         'alreadyHas': alreadyHas,
         // ignore: use_null_aware_elements
@@ -512,101 +616,82 @@ class FileTransferService extends ChangeNotifier {
     });
   }
 
+  /// Writes [response] to [partFile], hashing as it goes, and checks the
+  /// size and sha256 against the transfer's metadata.
   Future<void> _saveResponseToFile({
     required HttpClientResponse response,
-    required String savePath,
-    required String fileId,
-    required String expectedHash,
+    required File partFile,
+    required _Download download,
   }) async {
-    final file = File(savePath);
-    final parent = file.parent;
-    if (!await parent.exists()) {
-      await parent.create(recursive: true);
+    final metadata = download.metadata;
+    final id = metadata.transferId;
+    if (!await partFile.parent.exists()) {
+      await partFile.parent.create(recursive: true);
     }
-    final sink = file.openWrite();
-    int received = 0;
-    int lastLoggedPercent = -1;
-    final totalBytes = response.contentLength;
-
-    print('[PROGRESS] Starting file write to $savePath (total: $totalBytes bytes)');
-
+    final digest = _DigestSink();
+    final hasher = sha256.startChunkedConversion(digest);
+    final sink = partFile.openWrite();
+    var received = 0;
+    var lastNotified = 0;
+    final total = metadata.fileSize;
     try {
       await for (final chunk in response) {
+        if (download.cancelled) throw _CancelledException();
         sink.add(chunk);
+        hasher.add(chunk);
         received += chunk.length;
-        _downloadManager.updateProgress(fileId, received);
-
-        if (totalBytes > 0) {
-          final percent = (received * 100 ~/ totalBytes);
-          if (percent >= lastLoggedPercent + 5) {
-            lastLoggedPercent = percent;
-            print('[PROGRESS] $percent% ($received / $totalBytes bytes)');
-            notifyListeners();
-          }
-        } else {
-          // contentLength unknown — log every 1 MiB
-          if (received % (1024 * 1024) < 32768) {
-            print('[PROGRESS] $received bytes written');
-            notifyListeners();
-          }
+        _downloadManager.updateProgress(id, received);
+        // Notify UI listeners about every 2 %.
+        if (total <= 0 || received - lastNotified >= total ~/ 50) {
+          lastNotified = received;
+          _notify();
         }
       }
-    } catch (e, s) {
+    } finally {
       await sink.close();
-      await file.delete();
-      print('[PROGRESS ERROR]');
-      print('  Received $received bytes before error');
-      print('  Error: $e');
-      print('  Stack: $s');
-      rethrow;
     }
-
-    await sink.close();
-    print('[PROGRESS] Write complete: $received bytes written');
-
-    final bytes = await file.readAsBytes();
-    final hash = sha256.convert(bytes).toString();
-
-    print('[HASH VERIFICATION] expected=$expectedHash actual=$hash');
-
-    if (hash != expectedHash) {
-      await file.delete();
-      print('[HASH VERIFICATION FAILED] Deleting file $savePath');
-      throw Exception('SHA256 mismatch: expected $expectedHash, got $hash');
+    hasher.close();
+    if (download.cancelled) throw _CancelledException();
+    if (received != total) {
+      throw HttpException(
+          'Transfer incomplete: got $received of $total bytes');
+    }
+    final hash = digest.value.toString();
+    print('[HASH VERIFICATION] $id expected=${metadata.sha256Hash} '
+        'actual=$hash');
+    if (hash != metadata.sha256Hash) {
+      throw Exception(
+          'SHA256 mismatch: expected ${metadata.sha256Hash}, got $hash');
     }
   }
 
   Future<void> _autoDownloadIfNeeded(FileMetadata metadata) async {
-    print('[AUTO DOWNLOAD CHECK] fileId=${metadata.fileId} fileName=${metadata.fileName}');
-
-    if (metadata.senderIp == null) {
-      print('[DIAGNOSTIC] senderIp is null — will use fallback');
+    final id = metadata.transferId;
+    final existing = _downloadManager.getTask(id);
+    if (_downloads.containsKey(id) ||
+        existing?.status == DownloadStatus.completed) {
+      print('[AUTO DOWNLOAD SKIP] $id already downloading or done');
+      return;
     }
-
-    final exists = await fileExistsLocally(metadata.sha256Hash);
+    // Reserve the transfer before the first await so a duplicate
+    // FILE_METADATA arriving meanwhile does not start a second download.
+    final placeholder = _Download(metadata);
+    _downloads[id] = placeholder;
+    bool exists;
+    try {
+      exists = await fileExistsLocally(metadata.sha256Hash);
+    } finally {
+      if (_downloads[id] == placeholder) _downloads.remove(id);
+    }
+    if (placeholder.cancelled) return;
     if (exists) {
-      print('[AUTO DOWNLOAD SKIP] File already exists locally (SHA256 match)');
+      print('[AUTO DOWNLOAD SKIP] $id: file already exists locally');
       _lastAvailableMetadata = metadata;
-      notifyListeners();
+      _notify();
       _sendTransferStatus(metadata, true, null, alreadyHas: true);
       return;
     }
-
-    final ip = metadata.senderIp ?? '127.0.0.1';
-    if (metadata.senderIp == null) {
-      print('[DIAGNOSTIC] Using fallback IP: $ip');
-    } else {
-      print('[DIAGNOSTIC] Using senderIp: $ip');
-    }
-
-    print('[AUTO DOWNLOAD] Starting download from $ip:${metadata.transferPort}');
-
-    try {
-      await startDownload(host: ip, metadata: metadata);
-    } catch (e, s) {
-      print('[AUTO DOWNLOAD ERROR]');
-      print('  Error: $e');
-      print('  Stack: $s');
-    }
+    await startDownload(
+        host: metadata.senderIp ?? '127.0.0.1', metadata: metadata);
   }
 }

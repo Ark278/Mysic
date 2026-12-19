@@ -13,7 +13,9 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:room_manager/models/file_metadata.dart';
 import 'package:room_manager/services/download_manager.dart';
+import 'package:room_manager/services/file_transfer_service.dart';
 import 'package:room_manager/services/room_manager.dart';
 import 'package:room_manager/services/room_service.dart';
 
@@ -387,88 +389,353 @@ void main() {
   });
 
   // ─────────────────────────────── 8 ───────────────────────────────
+  /// Shares [file] from [d] and completes once [watcher] has received some,
+  /// but not all, of it.
+  Future<FileMetadata> shareAndWaitMidDownload(
+      Device d, File file, Device watcher) async {
+    final midDownload = Completer<void>();
+    late FileMetadata meta;
+    var shared = false;
+    void onDm() {
+      if (!shared) return;
+      final t = watcher.dm.getTask(meta.fileId);
+      if (t != null && t.receivedBytes > 0 &&
+          t.receivedBytes < t.totalBytes && !midDownload.isCompleted) {
+        midDownload.complete();
+      }
+    }
+
+    watcher.dm.addListener(onDm);
+    try {
+      meta = await d.svc.shareFile(file);
+      shared = true;
+      onDm();
+      await midDownload.future.timeout(const Duration(seconds: 10));
+    } finally {
+      watcher.dm.removeListener(onDm);
+    }
+    return meta;
+  }
+
   test(
-      '8. sharing a second file while the first is mid-download: first '
-      'download should still complete', () async {
+      '8. two shares back-to-back while the first (50 MB) is mid-download: '
+      'all complete with correct hashes on all receivers', () async {
     final host = await h.host();
     final a = await h.client('a');
-    await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+    final b = await h.client('b');
+    await waitUntil(() => _sameUsers([host, a, b], 3), reason: '3 users');
 
     final big = await h.randomFile('big.bin', 50 * 1024 * 1024, seed: 11);
     final small = await h.randomFile('small.bin', 64 * 1024, seed: 12);
+    final mid = await h.randomFile('mid.bin', 3 * 1024 * 1024, seed: 13);
 
-    final m1 = await host.svc.shareFile(big);
-    // Trigger 2nd share as soon as the client has started receiving bytes.
-    final midDownload = Completer<void>();
-    void onDm() {
-      final t = a.dm.getTask(m1.fileId);
-      if (t != null && t.receivedBytes > 0 && t.receivedBytes < t.totalBytes &&
-          !midDownload.isCompleted) {
-        midDownload.complete();
-      }
-    }
-
-    a.dm.addListener(onDm);
-    await midDownload.future.timeout(const Duration(seconds: 10));
-    a.dm.removeListener(onDm);
+    final m1 = await shareAndWaitMidDownload(host, big, a);
     final m2 = await host.svc.shareFile(small);
+    final m3 = await host.svc.shareFile(mid);
+    expect({m1.transferId, m2.transferId, m3.transferId}.length, 3);
 
     await waitUntil(
-        () =>
-            host.dm.getTransferResults(m1.fileId).isNotEmpty &&
-            host.dm.getTransferResults(m2.fileId).isNotEmpty,
-        timeout: const Duration(seconds: 20),
-        reason: 'results for both files');
-    final r1 = host.dm.getTransferResults(m1.fileId).single;
-    final r2 = host.dm.getTransferResults(m2.fileId).single;
-    print('[SCENARIO 8] big: success=${r1.success} error=${r1.error}; '
-        'small: success=${r2.success}');
-    expect(r2.success, isTrue);
-    expect(r1.success, isTrue,
-        reason: 'first transfer was aborted: ${r1.error}');
-  },
-      timeout: const Timeout(Duration(seconds: 60)),
-      skip: 'BUG: FileTransferService.shareFile() calls _closeFileServer() '
-          '(HttpServer.close(force: true)) on entry, killing in-flight '
-          'downloads of the previous share; receivers get a truncated stream, '
-          'delete the partial file and report success=false.');
+        () => [m1, m2, m3]
+            .every((m) => host.dm.successfulTransfers(m.fileId) == 2),
+        timeout: const Duration(seconds: 40),
+        reason: 'all three transfers succeed on both receivers');
 
-  test('8b. (documenting) second share mid-download aborts the first', () async {
+    for (final d in [a, b]) {
+      for (final (m, f) in [(m1, big), (m2, small), (m3, mid)]) {
+        final got = File('${d.storage.path}/${m.fileName}');
+        expect(await sha256OfFile(got), m.sha256Hash,
+            reason: '${d.name} ${m.fileName}');
+        expect(await got.length(), await f.length());
+        final t = d.dm.getTask(m.transferId)!;
+        expect(t.status, DownloadStatus.completed);
+        expect(t.totalBytes, m.fileSize, reason: 'progress is per transfer');
+      }
+      expect(Directory(d.storage.path).listSync().where(
+          (e) => e.path.endsWith('.part')), isEmpty);
+    }
+  }, timeout: const Timeout(Duration(seconds: 90)));
+
+  test('8b. one file server per device serves every active share', () async {
     final host = await h.host();
     final a = await h.client('a');
     await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+    final ft = host.svc.fileTransferService;
+    expect(ft.transferPort, isNull);
+    expect(ft.isSharing, isFalse);
 
-    final big = await h.randomFile('big.bin', 50 * 1024 * 1024, seed: 11);
-    final small = await h.randomFile('small.bin', 64 * 1024, seed: 12);
-    final m1 = await host.svc.shareFile(big);
-    final midDownload = Completer<void>();
-    void onDm() {
-      final t = a.dm.getTask(m1.fileId);
-      if (t != null && t.receivedBytes > 0 && t.receivedBytes < t.totalBytes &&
-          !midDownload.isCompleted) {
-        midDownload.complete();
-      }
-    }
+    final f1 = await h.randomFile('one.bin', 1024, seed: 1);
+    final f2 = await h.randomFile('two.bin', 2048, seed: 2);
+    final m1 = await host.svc.shareFile(f1);
+    final port = ft.transferPort;
+    final m2 = await host.svc.shareFile(f2);
 
-    a.dm.addListener(onDm);
-    await midDownload.future.timeout(const Duration(seconds: 10));
-    a.dm.removeListener(onDm);
-    final m2 = await host.svc.shareFile(small);
+    expect(port, isNotNull);
+    expect(ft.transferPort, port, reason: 'server is reused');
+    expect(m1.transferPort, port);
+    expect(m2.transferPort, port);
+    expect(m1.authToken, isNot(m2.authToken), reason: 'per-transfer token');
+    expect(m1.transferId, m1.fileId);
+    expect(m1.toJson()['transferId'], m1.transferId);
+    expect(ft.sharedFileMetadata, m2, reason: 'most recent share');
+    expect(ft.activeShares, [m1, m2]);
+    expect(ft.lastAvailableMetadata, m2);
 
     await waitUntil(
         () =>
-            host.dm.getTransferResults(m1.fileId).isNotEmpty &&
-            host.dm.getTransferResults(m2.fileId).isNotEmpty,
+            host.dm.successfulTransfers(m1.fileId) == 1 &&
+            host.dm.successfulTransfers(m2.fileId) == 1,
+        reason: 'both delivered');
+
+    await ft.stopSharing();
+    expect(ft.isSharing, isFalse);
+    expect(ft.transferPort, isNull);
+    expect(ft.sharedFileMetadata, isNull);
+  });
+
+  // ─────────────────────── 8c–8j. per-transfer ids ───────────────────────
+  test('8c. two devices share at the same time: everyone gets both files',
+      () async {
+    final host = await h.host();
+    final a = await h.client('a');
+    final b = await h.client('b');
+    await waitUntil(() => _sameUsers([host, a, b], 3), reason: '3 users');
+
+    final fh = await h.randomFile('from_host.bin', 4 * 1024 * 1024, seed: 31);
+    final fa = await h.randomFile('from_a.bin', 4 * 1024 * 1024, seed: 32);
+    final shares = await Future.wait(
+        [host.svc.shareFile(fh), a.svc.shareFile(fa)]);
+    final mh = shares[0], ma = shares[1];
+
+    await waitUntil(
+        () =>
+            host.dm.successfulTransfers(mh.fileId) == 2 &&
+            a.dm.successfulTransfers(ma.fileId) == 2,
         timeout: const Duration(seconds: 20),
-        reason: 'results for both files');
-    final r1 = host.dm.getTransferResults(m1.fileId).single;
-    print('[SCENARIO 8b] big transfer: success=${r1.success} '
-        'error=${r1.error}; task=${a.dm.getTask(m1.fileId)?.status}');
-    expect(r1.success, isFalse);
-    expect(a.dm.getTask(m1.fileId)!.status, DownloadStatus.failed);
-    expect(File('${a.storage.path}/big.bin').existsSync(), isFalse);
-    expect(host.dm.getTransferResults(m2.fileId).single.success, isTrue);
+        reason: 'both shares delivered to both other members');
+
+    for (final (d, m) in [(a, mh), (b, mh), (host, ma), (b, ma)]) {
+      final got = File('${d.storage.path}/${m.fileName}');
+      expect(await sha256OfFile(got), m.sha256Hash,
+          reason: '${d.name} ${m.fileName}');
+    }
+    // Statuses go to the right sender only.
+    expect(host.dm.getTransferResults(ma.fileId), isEmpty);
+    expect(a.dm.getTransferResults(mh.fileId), isEmpty);
+    expect(a.dm.getTransferResults(ma.fileId).map((r) => r.receiverUserId)
+        .toSet(), {'u_host', 'u_b'});
+  });
+
+  test('8d. stopShare revokes one transfer mid-download; the other '
+      'completes; retry of the revoked one fails cleanly', () async {
+    final host = await h.host();
+    final a = await h.client('a');
+    await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+    final ft = host.svc.fileTransferService;
+
+    final keep = await h.randomFile('keep.bin', 8 * 1024 * 1024, seed: 41);
+    final drop = await h.randomFile('drop.bin', 50 * 1024 * 1024, seed: 42);
+    final mKeep = await host.svc.shareFile(keep);
+    final mDrop = await shareAndWaitMidDownload(host, drop, a);
+    await ft.stopShare(mDrop.transferId);
+    expect(ft.isSharingTransfer(mDrop.transferId), isFalse);
+    expect(ft.isSharingTransfer(mKeep.transferId), isTrue);
+    expect(ft.sharedFileMetadata, mKeep);
+
+    await waitUntil(
+        () =>
+            host.dm.getTransferResults(mDrop.fileId).isNotEmpty &&
+            host.dm.successfulTransfers(mKeep.fileId) == 1,
+        timeout: const Duration(seconds: 20),
+        reason: 'revoked transfer reported, kept transfer delivered');
+    final r = host.dm.getTransferResults(mDrop.fileId).single;
+    expect(r.success, isFalse);
+    expect(a.dm.getTask(mDrop.transferId)!.status, DownloadStatus.failed);
+    expect(File('${a.storage.path}/drop.bin').existsSync(), isFalse);
+    expect(File('${a.storage.path}/drop.bin.part').existsSync(), isFalse);
+    expect(await sha256OfFile(File('${a.storage.path}/keep.bin')),
+        mKeep.sha256Hash);
+
+    // Retrying a revoked transfer gets 404 and fails cleanly.
+    await a.svc.fileTransferService.retryDownload(mDrop.transferId);
+    final t = a.dm.getTask(mDrop.transferId)!;
+    expect(t.status, DownloadStatus.failed);
+    expect(t.error, contains('404'));
+    expect(File('${a.storage.path}/drop.bin').existsSync(), isFalse);
   }, timeout: const Timeout(Duration(seconds: 60)));
+
+  test('8e. cancelDownload aborts and reports; retryDownload completes it',
+      () async {
+    final host = await h.host();
+    final a = await h.client('a');
+    await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+    final aft = a.svc.fileTransferService;
+
+    final f = await h.randomFile('cancel_me.bin', 50 * 1024 * 1024, seed: 51);
+    final m = await shareAndWaitMidDownload(host, f, a);
+    expect(aft.activeDownloadIds, contains(m.transferId));
+    await aft.cancelDownload(m.transferId);
+
+    expect(aft.activeDownloadIds, isNot(contains(m.transferId)));
+    expect(a.dm.getTask(m.transferId)!.status, DownloadStatus.cancelled);
+    expect(File('${a.storage.path}/cancel_me.bin').existsSync(), isFalse);
+    expect(File('${a.storage.path}/cancel_me.bin.part').existsSync(), isFalse);
+    await waitUntil(() => host.dm.getTransferResults(m.fileId).isNotEmpty,
+        reason: 'sender told about the cancel');
+    final r = host.dm.getTransferResults(m.fileId).single;
+    expect(r.success, isFalse);
+    expect(r.error, contains('cancelled'));
+    expect(host.svc.fileTransferService.isSharingTransfer(m.transferId),
+        isTrue, reason: 'cancel on a receiver does not revoke the share');
+
+    await aft.retryDownload(m.transferId);
+    expect(a.dm.getTask(m.transferId)!.status, DownloadStatus.completed);
+    expect(await sha256OfFile(File('${a.storage.path}/cancel_me.bin')),
+        m.sha256Hash);
+    await waitUntil(() => host.dm.successfulTransfers(m.fileId) == 1,
+        reason: 'sender sees the retry succeed');
+    expect(host.dm.getTransferResults(m.fileId).single.success, isTrue,
+        reason: 'latest result per receiver replaces the failure');
+  }, timeout: const Timeout(Duration(seconds: 60)));
+
+  test('8f. file server: bad token 403, unknown or revoked id 404', () async {
+    final host = await h.host();
+    final ft = host.svc.fileTransferService;
+    final f = await h.randomFile('guarded.bin', 10 * 1024, seed: 61);
+    final m = await host.svc.shareFile(f);
+    final port = ft.transferPort!;
+
+    Future<(int, List<int>)> get(String path, [String? token]) async {
+      final client = HttpClient();
+      try {
+        final req = await client.getUrl(Uri(
+            scheme: 'http',
+            host: '127.0.0.1',
+            port: port,
+            path: path,
+            queryParameters: token == null ? null : {'token': token}));
+        final res = await req.close();
+        final body = await res.expand((c) => c).toList();
+        return (res.statusCode, body);
+      } finally {
+        client.close(force: true);
+      }
+    }
+
+    final ok = await get('/${m.transferId}', m.authToken);
+    expect(ok.$1, 200);
+    expect(_sha(ok.$2), m.sha256Hash);
+    expect(FileTransferService.downloadUri('127.0.0.1', m).path,
+        '/${m.transferId}');
+
+    expect((await get('/${m.transferId}', 'wrong')).$1, 403);
+    expect((await get('/${m.transferId}')).$1, 403);
+    expect((await get('/doesnotexist', m.authToken)).$1, 404);
+    expect((await get('/', m.authToken)).$1, 200,
+        reason: 'legacy /?token= still served');
+
+    await ft.stopShare(m.transferId);
+    expect((await get('/${m.transferId}', m.authToken)).$1, 404);
+  });
+
+  test('8g. duplicate FILE_METADATA for an in-flight transfer does not '
+      'start a second download', () async {
+    final host = await h.host();
+    final a = await h.client('a');
+    await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+    final aft = a.svc.fileTransferService;
+    final statuses = <Map<String, dynamic>>[];
+    final orig = aft.onSendMessage;
+    aft.onSendMessage = (msg) {
+      if (msg['type'] == 'FILE_TRANSFER_STATUS') statuses.add(msg);
+      orig?.call(msg);
+    };
+
+    final f = await h.randomFile('dup.bin', 20 * 1024 * 1024, seed: 71);
+    final m = await shareAndWaitMidDownload(host, f, a);
+    final dup = {
+      'type': 'FILE_METADATA',
+      'payload': {...m.toJson(), 'senderIp': '127.0.0.1'},
+    };
+    aft.handleRoomMessage(dup);
+    aft.handleRoomMessage(dup);
+
+    await waitUntil(() => host.dm.successfulTransfers(m.fileId) == 1,
+        timeout: const Duration(seconds: 20), reason: 'download completes');
+    // Again after completion.
+    aft.handleRoomMessage(dup);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(statuses.length, 1, reason: 'exactly one download ran');
+    expect(statuses.single['payload']['transferId'], m.transferId);
+    expect(a.dm.getTask(m.transferId)!.status, DownloadStatus.completed);
+    expect(Directory(a.storage.path).listSync().map((e) => e.uri.pathSegments
+        .last), ['dup.bin']);
+  }, timeout: const Timeout(Duration(seconds: 60)));
+
+  test('8h. same name, different content: both saved, no overwrite',
+      () async {
+    final host = await h.host();
+    final a = await h.client('a');
+    await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+
+    Future<File> make(String dir, int seed) async {
+      await Directory('${h.src.path}/$dir').create();
+      final bytes = Uint8List.fromList(
+          List.generate(200 * 1024, (i) => Random(seed).nextInt(256)));
+      return File('${h.src.path}/$dir/song.mp3')
+        ..writeAsBytesSync(bytes, flush: true);
+    }
+
+    final f1 = await make('x', 81);
+    final f2 = await make('y', 82);
+    final f3 = await make('z', 83);
+    final m1 = await host.svc.shareFile(f1);
+    final m2 = await host.svc.shareFile(f2);
+    final m3 = await host.svc.shareFile(f3);
+    expect({m1.sha256Hash, m2.sha256Hash, m3.sha256Hash}.length, 3);
+    await waitUntil(
+        () => [m1, m2, m3]
+            .every((m) => host.dm.successfulTransfers(m.fileId) == 1),
+        reason: 'all three delivered');
+
+    final names = Directory(a.storage.path)
+        .listSync()
+        .map((e) => e.uri.pathSegments.last)
+        .toSet();
+    expect(names, {'song.mp3', 'song (1).mp3', 'song (2).mp3'});
+    final aft = a.svc.fileTransferService;
+    final paths = <String>{};
+    for (final m in [m1, m2, m3]) {
+      final p = (await aft.localPathFor(m.sha256Hash))!;
+      expect(await sha256OfFile(File(p)), m.sha256Hash);
+      paths.add(p);
+    }
+    expect(paths.length, 3);
+  });
+
+  test('8i. sha256OfFile (streamed) equals sha256 of the bytes', () async {
+    for (final size in [0, 1, 65535, 65536, 3 * 1024 * 1024 + 7]) {
+      final f = await h.randomFile('h_$size.bin', size, seed: size);
+      expect(await sha256OfFile(f), _sha(await f.readAsBytes()),
+          reason: 'size $size');
+    }
+  });
+
+  test('8j. a sender ignores statuses for transfers it did not share',
+      () async {
+    final host = await h.host();
+    final ft = host.svc.fileTransferService;
+    ft.handleRoomMessage({
+      'type': 'FILE_TRANSFER_STATUS',
+      'payload': {
+        'fileId': 'notmine',
+        'transferId': 'notmine',
+        'senderUserId': 'u_host',
+        'receiverUserId': 'u_x',
+        'success': true,
+      },
+    });
+    expect(host.dm.getTransferResults('notmine'), isEmpty);
+  });
 
   // ─────────────────────────────── 9 ───────────────────────────────
   group('9. message dispatcher', () {

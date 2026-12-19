@@ -244,7 +244,7 @@ class _RoomScreenState extends State<RoomScreen> {
                 ),
 
                 // Active downloads
-                if (dm.activeTasks.isNotEmpty || dm.completedTasks.isNotEmpty)
+                if (dm.tasks.isNotEmpty)
                   _buildDownloadSection(theme, dm),
 
                 const SizedBox(height: 12),
@@ -292,7 +292,7 @@ class _RoomScreenState extends State<RoomScreen> {
   }
 
   Widget _buildDownloadSection(ThemeData theme, DownloadManager dm) {
-    final tasks = [...dm.activeTasks, ...dm.completedTasks];
+    final tasks = [...dm.activeTasks, ...dm.stoppedTasks, ...dm.completedTasks];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -316,6 +316,8 @@ class _RoomScreenState extends State<RoomScreen> {
     final isActive = task.status == DownloadStatus.downloading;
     final isDone = task.status == DownloadStatus.completed;
     final isFailed = task.status == DownloadStatus.failed;
+    final isCancelled = task.status == DownloadStatus.cancelled;
+    final files = _roomService.fileTransferService;
 
     Color statusColor;
     IconData statusIcon;
@@ -340,6 +342,10 @@ class _RoomScreenState extends State<RoomScreen> {
       statusColor = theme.colorScheme.error;
       statusIcon = Icons.error;
       statusText = task.error ?? 'Failed';
+    } else if (isCancelled) {
+      statusColor = theme.colorScheme.onSurfaceVariant;
+      statusIcon = Icons.cancel_outlined;
+      statusText = 'Cancelled';
     } else {
       statusColor = theme.colorScheme.tertiary;
       statusIcon = Icons.hourglass_bottom;
@@ -370,6 +376,19 @@ class _RoomScreenState extends State<RoomScreen> {
                 ],
               ),
             ),
+            if (isActive)
+              IconButton(
+                icon: const Icon(Icons.close_rounded),
+                tooltip: 'Cancel download',
+                onPressed: () => files.cancelDownload(task.fileId),
+              ),
+            if ((isFailed || isCancelled) &&
+                files.receivedMetadata(task.fileId) != null)
+              IconButton(
+                icon: const Icon(Icons.refresh_rounded),
+                tooltip: 'Retry download',
+                onPressed: () => files.retryDownload(task.fileId),
+              ),
           ],
         ),
       ),
