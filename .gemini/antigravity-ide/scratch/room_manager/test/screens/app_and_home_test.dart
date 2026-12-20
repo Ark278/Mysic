@@ -4,7 +4,6 @@ import 'package:room_manager/main.dart';
 import 'package:room_manager/screens/create_room_screen.dart';
 import 'package:room_manager/screens/home_screen.dart';
 import 'package:room_manager/screens/join_room_screen.dart';
-import 'package:room_manager/screens/room_screen.dart';
 import 'package:room_manager/services/room_service.dart';
 import 'package:room_manager/widgets/room_state_provider.dart';
 
@@ -46,8 +45,6 @@ void main() {
     expect(find.text('Create Room'), findsOneWidget);
     expect(find.text('Join Room'), findsOneWidget);
     expect(find.text('Tap to set save folder'), findsOneWidget);
-    expect(find.text('Server is running'), findsNothing);
-    expect(find.text('Rejoin Room'), findsNothing);
   });
 
   testWidgets('home shows the chosen save folder and follows changes',
@@ -79,29 +76,5 @@ void main() {
     // Let the scan timeout elapse so no timer is left pending.
     await tester.pump(const Duration(seconds: 9));
     expect(find.text('No rooms found'), findsOneWidget);
-  });
-
-  testWidgets('a still-running server offers Rejoin, which reopens the room',
-      (tester) async {
-    final port = (await tester.runAsync(freeTcpPort))!;
-    late String code;
-    await tester.runAsync(() async {
-      code = service.createRoom(roomName: 'Jazz');
-      await service.initHostRoomManager(
-          port: port, userId: 'host1', userName: 'Host', roomCode: code);
-      service.setCurrentRoom(code);
-    });
-
-    await pumpHome(tester);
-    expect(find.text('Server is running'), findsOneWidget);
-    await tester.tap(find.text('Rejoin Room'));
-    await pumpUntil(tester, () => find.byType(RoomScreen).evaluate().isNotEmpty,
-        reason: 'room screen');
-    await tester.pumpAndSettle();
-    expect(find.text(code), findsOneWidget);
-    expect(service.isHost, isTrue);
-
-    await unmountApp(tester);
-    await tester.runAsync(service.endRoom);
   });
 }

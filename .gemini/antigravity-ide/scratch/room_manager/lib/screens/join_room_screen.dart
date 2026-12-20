@@ -77,25 +77,6 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
   Future<void> _enterRoom(DiscoveredRoom room) async {
     final roomService = RoomStateProvider.of(context);
 
-    bool rejoined = false;
-    try {
-      rejoined = await roomService.rejoinOwnRoom(
-        host: room.hostIp,
-        port: room.port,
-      );
-    } catch (_) {
-      rejoined = false;
-    }
-    if (rejoined) {
-      roomService.setRoomName(room.name);
-      if (!mounted) return;
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(builder: (_) => const RoomScreen()),
-      );
-      return;
-    }
-
     roomService.registerRoom(Room(code: room.roomCode, members: ['You']));
     roomService.joinRoom(room.roomCode);
     roomService.setRoomName(room.name);

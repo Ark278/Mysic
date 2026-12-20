@@ -66,6 +66,15 @@ class RoomService extends ChangeNotifier {
   int? get hostPort => _hostPort;
   bool get hasActiveServer => _roomManager?.isHost == true;
 
+  /// Why this device was last put out of a room it had joined as a client:
+  /// [endReasonHostEnded] or [endReasonLostConnection]. Null after leaving
+  /// voluntarily, while hosting, and once a new room is entered.
+  String? get lastEndReason => _lastEndReason;
+  String? _lastEndReason;
+
+  static const String endReasonHostEnded = 'Host ended the room';
+  static const String endReasonLostConnection = 'Lost connection to host';
+
   String get deviceId {
     _deviceId ??= _generateUserId();
     return _deviceId!;
@@ -87,11 +96,9 @@ class RoomService extends ChangeNotifier {
 
     final newRoom = Room(code: code, members: ['Host']);
     _activeRooms[code] = newRoom;
-    if (!hasActiveServer) {
-      _hostedRoomCode = code;
-      _isHost = true;
-      _roomName = roomName.isNotEmpty ? roomName : 'Room $code';
-    }
+    _hostedRoomCode = code;
+    _isHost = true;
+    _roomName = roomName.isNotEmpty ? roomName : 'Room $code';
     notifyListeners();
     return code;
   }
@@ -180,6 +187,7 @@ class RoomService extends ChangeNotifier {
     );
     _hostPort = port;
     _hostedRoomCode = roomCode;
+    _lastEndReason = null;
     _wire(userId, host: true);
   }
 
@@ -234,41 +242,8 @@ class RoomService extends ChangeNotifier {
       deviceId: deviceId,
       roomCode: roomCode,
     );
+    _lastEndReason = null;
     _wire(userId, host: false);
-  }
-
-  Future<bool> rejoinOwnServer() async {
-    if (_roomManager == null || !_roomManager!.isHost || _hostPort == null) {
-      return false;
-    }
-    try {
-      return await rejoinOwnRoom(host: '127.0.0.1', port: _hostPort!);
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<bool> rejoinOwnRoom({
-    required String host,
-    required int port,
-  }) async {
-    if (_roomManager == null || !_roomManager!.isHost) return false;
-
-    _roomManager!.removeListener(_onRoomManagerChanged);
-    _roomManager!.addListener(_onRoomManagerChanged);
-
-    final newUserId = _generateUserId();
-    await _roomManager!.connectAsClient(
-      host: host,
-      port: port,
-      userId: newUserId,
-      userName: 'Host',
-      roomCode: _hostedRoomCode ?? '',
-    );
-
-    _isHost = true;
-    notifyListeners();
-    return true;
   }
 
   Future<FileMetadata> shareFile(File file) async {
@@ -318,43 +293,59 @@ class RoomService extends ChangeNotifier {
   void _onRoomManagerChanged() {
     final rm = _roomManager;
     if (rm == null) return;
-    final hasNoConnection = !rm.hasConnection;
-    if (hasNoConnection || (!rm.isHost && _hostPort != null)) {
+    if (!rm.hasConnection) {
+      // The room is over for this device: the host ended it, the connection
+      // to the host dropped, or this device left / ended it itself.
+      if (rm.leftLocally || !rm.isClient) {
+        _lastEndReason = null;
+      } else if (rm.roomEndedReason != null) {
+        _lastEndReason = endReasonHostEnded;
+      } else {
+        _lastEndReason = endReasonLostConnection;
+      }
+      if (!rm.isClient) stopHostAdvertisement();
       fileTransferService.stopSharing();
       _hostPort = null;
       _hostedRoomCode = null;
       _currentRoom = null;
       _isHost = false;
       _roomName = '';
-      if (hasNoConnection) {
-        // We are inside rm.notifyListeners(): detach now, dispose later.
-        _detachRoomManager();
-        final closed = Completer<void>();
-        _trackPendingClose(closed.future);
-        scheduleMicrotask(() {
-          rm.dispose();
-          closed.complete(rm.closed);
-        });
-      }
+      // We are inside rm.notifyListeners(): detach now, dispose later.
+      _detachRoomManager();
+      final closed = Completer<void>();
+      _trackPendingClose(closed.future);
+      scheduleMicrotask(() {
+        rm.dispose();
+        closed.complete(rm.closed);
+      });
     }
     notifyListeners();
   }
 
+  /// Leaves the current room. On the host this ends the room for everyone
+  /// ([endRoom]); a client tells the host and disconnects. A no-op for the
+  /// connection when there is none (e.g. the host already ended the room),
+  /// so [lastEndReason] is kept.
   void leaveCurrentRoom() {
-    if (_roomManager?.isHost == true) {
-      _isHost = false;
-      notifyListeners();
+    final rm = _roomManager;
+    if (rm != null && rm.isHost) {
+      endRoom();
       return;
     }
-
-    disposeRoomManager();
+    if (rm != null) {
+      _lastEndReason = null;
+      // Sends LEAVE_ROOM; the resulting notification detaches [rm].
+      rm.leaveRoom();
+      disposeRoomManager();
+    }
     _currentRoom = null;
     _isHost = false;
     _roomName = '';
     notifyListeners();
   }
 
-  /// Ends the room. State is reset synchronously; the future completes once
+  /// Ends the room: clients get `ROOM_ENDED` and are disconnected, the
+  /// server is closed, advertising and file sharing stop. State is reset synchronously; the future completes once
   /// the server port is released.
   Future<void> endRoom() {
     final rm = _detachRoomManager();
@@ -365,6 +356,7 @@ class RoomService extends ChangeNotifier {
     stopHostAdvertisement();
     fileTransferService.stopSharing();
     fileTransferService.clearPendingMetadata();
+    _lastEndReason = null;
     _hostPort = null;
     _hostedRoomCode = null;
     _currentRoom = null;

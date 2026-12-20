@@ -946,4 +946,166 @@ void main() {
         port: h.port, userId: 'u_host', userName: 'Host', roomCode: _code);
     expect(host.rm!.isHost, isTrue);
   });
+
+  // ─────────────────────────────── 11 ──────────────────────────────
+  group('11. host leaving ends the room', () {
+    test('11a. host leaveCurrentRoom: both clients get ROOM_ENDED, disconnect '
+        'and reset with "Host ended the room"', () async {
+      final host = await h.host();
+      final a = await h.client('a');
+      final b = await h.client('b');
+      await waitUntil(() => _sameUsers([host, a, b], 3), reason: '3 users');
+      final hostRm = host.rm!;
+      final clientRms = [a.rm!, b.rm!];
+      final delivered = <String>[];
+      for (final rm in clientRms) {
+        rm.addMessageHandler((m) => delivered.add(m['type'] as String));
+      }
+
+      host.svc.leaveCurrentRoom();
+      expect(host.rm, isNull);
+      expect(host.svc.currentRoom, isNull);
+      expect(host.svc.isHost, isFalse);
+      expect(host.svc.playbackHub, isNull);
+      expect(host.svc.playbackService, isNull);
+      expect(host.svc.lastEndReason, isNull);
+      expect(hostRm.isHost, isFalse);
+
+      await waitUntil(() => a.rm == null && b.rm == null,
+          reason: 'clients reset');
+      for (final rm in clientRms) {
+        expect(rm.roomEndedReason, 'host_left');
+        expect(rm.hasConnection, isFalse);
+        expect(rm.users, isEmpty);
+      }
+      for (final c in [a, b]) {
+        expect(c.svc.lastEndReason, 'Host ended the room', reason: c.name);
+        expect(RoomService.endReasonHostEnded, 'Host ended the room');
+        expect(c.svc.currentRoom, isNull);
+        expect(c.svc.playbackService, isNull);
+        expect(c.svc.isHost, isFalse);
+      }
+      // ROOM_ENDED is internal: never handed to player/message handlers.
+      expect(delivered, isNot(contains('ROOM_ENDED')));
+      expect(RoomManager.internalTypes, contains('ROOM_ENDED'));
+      expect(h.flutterErrors, isEmpty);
+    });
+
+    test('11b. after the host leaves, its server port is free (rebind works)',
+        () async {
+      final host = await h.host();
+      final a = await h.client('a');
+      await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+      final hostRm = host.rm!;
+
+      host.svc.leaveCurrentRoom();
+      await hostRm.closed;
+      final server = await HttpServer.bind(InternetAddress.anyIPv4, h.port);
+      await server.close(force: true);
+      await waitUntil(() => a.rm == null, reason: 'client reset');
+    });
+
+    test('11c. RoomManager.leaveRoom on the host ends the room too', () async {
+      final host = await h.host();
+      final a = await h.client('a');
+      await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+      final aRm = a.rm!;
+
+      host.rm!.leaveRoom();
+      await waitUntil(() => a.rm == null && host.rm == null,
+          reason: 'both reset');
+      expect(aRm.roomEndedReason, 'host_left');
+      expect(a.svc.lastEndReason, 'Host ended the room');
+      expect(host.svc.lastEndReason, isNull);
+    });
+
+    test('11d. host dropping without ROOM_ENDED -> "Lost connection to host"',
+        () async {
+      final host = await h.host();
+      final a = await h.client('a');
+      final b = await h.client('b');
+      await waitUntil(() => _sameUsers([host, a, b], 3), reason: '3 users');
+      final aRm = a.rm!;
+
+      // Simulates the host app being killed: sockets close, no ROOM_ENDED.
+      await host.rm!.endRoom(notifyClients: false);
+      await waitUntil(() => a.rm == null && b.rm == null,
+          reason: 'clients reset');
+      expect(aRm.roomEndedReason, isNull);
+      for (final c in [a, b]) {
+        expect(c.svc.lastEndReason, 'Lost connection to host', reason: c.name);
+        expect(c.svc.currentRoom, isNull);
+      }
+    });
+
+    test('11e. a client leaving only removes that member; nobody else is '
+        'affected', () async {
+      final host = await h.host();
+      final a = await h.client('a');
+      final b = await h.client('b');
+      await waitUntil(() => _sameUsers([host, a, b], 3), reason: '3 users');
+
+      a.svc.leaveCurrentRoom();
+      expect(a.rm, isNull);
+      expect(a.svc.lastEndReason, isNull);
+      await waitUntil(() => _sameUsers([host, b], 2), reason: '2 users');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(host.rm!.isHost, isTrue);
+      expect(host.rm!.users.map((u) => u.id).toSet(), {'u_host', 'u_b'});
+      expect(b.rm!.hasConnection, isTrue);
+      expect(b.svc.lastEndReason, isNull);
+      expect(b.rm!.users.firstWhere((u) => u.isHost).id, 'u_host');
+      expect(a.svc.lastEndReason, isNull);
+    });
+
+    test('11f. a client cannot end the room or take over as host', () async {
+      final host = await h.host();
+      final a = await h.client('a');
+      await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+
+      // A client forging ROOM_ENDED is ignored by the host.
+      a.rm!.sendMessage({
+        'type': 'ROOM_ENDED',
+        'payload': {'reason': 'host_left'},
+      });
+      // A client joining with the host's deviceId is never host and does not
+      // evict the host's entry.
+      final imposter = await RoomManager.createClient(
+          host: '127.0.0.1',
+          port: h.port,
+          userId: 'u_imp',
+          userName: 'imp',
+          deviceId: host.svc.deviceId,
+          roomCode: _code);
+      await waitUntil(() => _sameUsers([host, a], 3), reason: '3 users');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(host.rm!.isHost, isTrue);
+      expect(a.rm!.hasConnection, isTrue);
+      final hosts = host.rm!.users.where((u) => u.isHost).toList();
+      expect(hosts.map((u) => u.id), ['u_host']);
+      expect(a.rm!.users.where((u) => u.isHost).map((u) => u.id), ['u_host']);
+      imposter.dispose();
+    });
+
+    test('11g. a fresh join after a room ended clears lastEndReason',
+        () async {
+      final host = await h.host();
+      final a = await h.client('a');
+      await waitUntil(() => _sameUsers([host, a], 2), reason: '2 users');
+      await host.svc.endRoom();
+      await waitUntil(() => a.rm == null, reason: 'a reset');
+      expect(a.svc.lastEndReason, 'Host ended the room');
+
+      await host.svc.initHostRoomManager(
+          port: h.port, userId: 'u_host', userName: 'Host', roomCode: _code);
+      await a.svc.initClientRoomManager(
+          host: '127.0.0.1',
+          port: h.port,
+          userId: 'u_a',
+          userName: 'a',
+          roomCode: _code);
+      expect(a.svc.lastEndReason, isNull);
+      await waitUntil(() => _sameUsers([host, a], 2), reason: 'rejoined');
+    });
+  });
 }

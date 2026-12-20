@@ -17,28 +17,61 @@ class _RoomScreenState extends State<RoomScreen> {
   late RoomService _roomService;
   bool _adStarted = false;
   bool _transfersExpanded = false;
+  bool _subscribed = false;
+  bool _wasInRoom = false;
+  bool _closing = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _roomService = RoomStateProvider.of(context);
+    final service = RoomStateProvider.of(context);
+    if (_subscribed && identical(service, _roomService)) return;
+    if (_subscribed) _unsubscribe();
+    _roomService = service;
+    _wasInRoom = _roomService.currentRoom != null;
     _startHostAdvertisementIfNeeded();
     _roomService.fileTransferService.addListener(_onTransferChanged);
+    _roomService.addListener(_onRoomChanged);
+    _subscribed = true;
+  }
+
+  void _unsubscribe() {
+    _roomService.removeListener(_updateHostAdvertisement);
+    _roomService.removeListener(_onRoomChanged);
+    _roomService.fileTransferService.removeListener(_onTransferChanged);
   }
 
   @override
   void dispose() {
-    _roomService.removeListener(_updateHostAdvertisement);
-    _roomService.fileTransferService.removeListener(_onTransferChanged);
-    final serverPersists = _roomService.roomManager?.isHost == true;
-    if (!serverPersists) {
-      _roomService.stopHostAdvertisement();
-      _adStarted = false;
-    }
-    // leaveCurrentRoom() notifies listeners; the tree is locked during
-    // dispose, so leave once the current frame's work is done.
+    if (_subscribed) _unsubscribe();
+    _roomService.stopHostAdvertisement();
+    _adStarted = false;
+    // Leaving as host ends the room for everyone. leaveCurrentRoom()
+    // notifies listeners; the tree is locked during dispose, so leave once
+    // the current frame's work is done.
     scheduleMicrotask(_roomService.leaveCurrentRoom);
     super.dispose();
+  }
+
+  /// A client whose room ended (host left or connection lost) goes back
+  /// home and is told why.
+  void _onRoomChanged() {
+    final inRoom = _roomService.currentRoom != null;
+    if (inRoom) {
+      _wasInRoom = true;
+      return;
+    }
+    final reason = _roomService.lastEndReason;
+    if (!_wasInRoom || reason == null || _closing || !mounted) return;
+    _closing = true;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    Navigator.pop(context);
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(reason),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   void _onTransferChanged() {
@@ -70,7 +103,10 @@ class _RoomScreenState extends State<RoomScreen> {
   }
 
   void _leaveRoom() {
-    _roomService.roomManager?.leaveRoom();
+    if (_closing) return;
+    _closing = true;
+    // Host: ends the room for everyone. Client: leaves it.
+    _roomService.leaveCurrentRoom();
     Navigator.pop(context);
   }
 

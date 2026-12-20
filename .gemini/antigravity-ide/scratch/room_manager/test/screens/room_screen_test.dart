@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:room_manager/models/room.dart';
@@ -195,4 +197,120 @@ void main() {
       await cleanUp(tester);
     },
   );
+
+  testWidgets('host Leave ends the room: clients reset with the reason, '
+      'advertising stops and the port is released', (tester) async {
+    await startHost(tester);
+    final bob = await join(tester, 'Bob');
+    final amy = await join(tester, 'Amy');
+    await pumpUntil(tester, () => host.roomManager!.users.length == 3,
+        reason: '3 members');
+    await openRoom(tester, host);
+    final ad = bonsoir.lastBroadcast;
+    final hostRm = host.roomManager!;
+
+    await tester.tap(find.byTooltip('Leave Room'));
+    await tester.pumpAndSettle();
+    expect(find.text('launch'), findsOneWidget);
+    expect(host.roomManager, isNull);
+    expect(host.hasActiveServer, isFalse);
+    expect(host.playbackHub, isNull);
+    expect(host.lastEndReason, isNull);
+    expect(ad.stopped, isTrue);
+    expect(bonsoir.broadcasts.every((b) => b.stopped || !b.started), isTrue);
+
+    await pumpUntil(tester, () => bob.roomManager == null && amy.roomManager == null,
+        reason: 'clients reset');
+    expect(bob.lastEndReason, 'Host ended the room');
+    expect(amy.lastEndReason, 'Host ended the room');
+    expect(bob.currentRoom, isNull);
+
+    await tester.runAsync(() async {
+      await hostRm.closed;
+      final server = await HttpServer.bind(InternetAddress.anyIPv4, port);
+      await server.close(force: true);
+    });
+    await cleanUp(tester);
+  });
+
+  testWidgets('host leaving via back navigation (RoomScreen dispose) ends '
+      'the room', (tester) async {
+    await startHost(tester);
+    final bob = await join(tester, 'Bob');
+    await pumpUntil(tester, () => host.roomManager!.users.length == 2,
+        reason: '2 members');
+    await openRoom(tester, host);
+
+    tester.state<NavigatorState>(find.byType(Navigator)).pop();
+    await tester.pumpAndSettle();
+    await pumpUntil(tester, () => host.roomManager == null, reason: 'ended');
+    expect(bonsoir.lastBroadcast.stopped, isTrue);
+    await pumpUntil(tester, () => bob.roomManager == null,
+        reason: 'client reset');
+    expect(bob.lastEndReason, 'Host ended the room');
+    await cleanUp(tester);
+  });
+
+  testWidgets('client room screen pops home and shows "Host ended the room" '
+      'when the host leaves', (tester) async {
+    await startHost(tester);
+    final bob = await join(tester, 'Bob');
+    await openRoom(tester, bob);
+    await pumpUntil(tester, () => (bob.roomManager?.users.length ?? 0) == 2,
+        reason: 'client sees both');
+
+    await tester.runAsync(() async => host.leaveCurrentRoom());
+    await pumpUntil(tester, () => bob.lastEndReason != null,
+        reason: 'client notices the end');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(RoomScreen), findsNothing);
+    expect(find.text('launch'), findsOneWidget);
+    expect(find.text('Host ended the room'), findsOneWidget);
+    expect(find.text('Room session expired or invalid.'), findsNothing);
+    await tester.pump(const Duration(seconds: 5));
+    await cleanUp(tester);
+  });
+
+  testWidgets('client room screen shows "Lost connection to host" when the '
+      'host vanishes without ending the room', (tester) async {
+    await startHost(tester);
+    final bob = await join(tester, 'Bob');
+    await openRoom(tester, bob);
+    await pumpUntil(tester, () => (bob.roomManager?.users.length ?? 0) == 2,
+        reason: 'client sees both');
+
+    await tester
+        .runAsync(() => host.roomManager!.endRoom(notifyClients: false));
+    await pumpUntil(tester, () => bob.lastEndReason != null,
+        reason: 'client notices the end');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(RoomScreen), findsNothing);
+    expect(find.text('Lost connection to host'), findsOneWidget);
+    expect(bob.lastEndReason, 'Lost connection to host');
+    await tester.pump(const Duration(seconds: 5));
+    await cleanUp(tester);
+  });
+
+  testWidgets('a client leaving itself shows no end-of-room snackbar',
+      (tester) async {
+    await startHost(tester);
+    final bob = await join(tester, 'Bob');
+    final amy = await join(tester, 'Amy');
+    await pumpUntil(tester, () => host.roomManager!.users.length == 3,
+        reason: '3 members');
+    await openRoom(tester, bob);
+
+    await tester.tap(find.byTooltip('Leave Room'));
+    await tester.pumpAndSettle();
+    expect(find.text('launch'), findsOneWidget);
+    expect(find.byType(SnackBar), findsNothing);
+    expect(bob.lastEndReason, isNull);
+    await pumpUntil(tester, () => host.roomManager!.users.length == 2,
+        reason: 'host drops Bob');
+    expect(amy.roomManager!.hasConnection, isTrue);
+    expect(amy.lastEndReason, isNull);
+    await cleanUp(tester);
+  });
 }

@@ -36,9 +36,11 @@ typedef HostMessageHook = bool Function(
 ///   host-side hub sees commands from the host's own UI.
 /// * Client [sendMessage]: goes to the host only; it is not echoed back to the
 ///   sender's own handlers.
-/// * Host that re-joined its own server as a client ([connectAsClient]):
-///   messages from other clients reach the host's handlers through its own
-///   client socket; its own messages reach them through the server path.
+///
+/// The host is always the device that owns the server. When the host leaves
+/// ([leaveRoom], [endRoom] or [dispose]) the room ends: every client gets
+/// `ROOM_ENDED {reason: 'host_left'}` and is then disconnected. There is no
+/// host hand-over.
 class RoomManager extends ChangeNotifier {
   /// Types the room/file layer handles itself. They are never passed to
   /// [HostMessageHook]s and never get the generic relay.
@@ -47,6 +49,7 @@ class RoomManager extends ChangeNotifier {
     'JOIN_ROOM',
     'JOIN_REJECTED',
     'LEAVE_ROOM',
+    'ROOM_ENDED',
     'FILE_METADATA',
     'FILE_TRANSFER_STATUS',
   };
@@ -59,7 +62,6 @@ class RoomManager extends ChangeNotifier {
   final String _userId;
   final String _userName;
   final String _deviceId;
-  final String _originalHostDeviceId;
 
   String? _hostIp;
   String? _hostAddress;
@@ -68,6 +70,8 @@ class RoomManager extends ChangeNotifier {
   final List<HostMessageHook> _hostHooks = [];
   Future<void>? _closeFuture;
   bool _disposed = false;
+  bool _leftLocally = false;
+  String? _roomEndedReason;
 
   String? _roomCode;
 
@@ -77,8 +81,7 @@ class RoomManager extends ChangeNotifier {
     required String deviceId,
   })  : _userId = userId,
       _userName = userName,
-      _deviceId = deviceId,
-      _originalHostDeviceId = deviceId;
+      _deviceId = deviceId;
 
   List<RoomUser> get users => List.unmodifiable(_users);
   String get userId => _userId;
@@ -89,6 +92,17 @@ class RoomManager extends ChangeNotifier {
   String? get hostIp => _hostIp;
   String? get hostAddress => _hostAddress;
   String? get roomCode => _roomCode;
+
+  /// True for a manager created with [createClient].
+  bool get isClient => _hostIp != null;
+
+  /// True once this device itself left or ended the room ([leaveRoom],
+  /// [endRoom], [dispose]), as opposed to losing the connection.
+  bool get leftLocally => _leftLocally;
+
+  /// Client: the `reason` of the host's `ROOM_ENDED` message, once received
+  /// (e.g. `host_left`). Null if the connection dropped without one.
+  String? get roomEndedReason => _roomEndedReason;
 
   /// Completes once the server and sockets closed by the last [endRoom],
   /// [leaveRoom] or [dispose] are fully closed (the port can be re-bound).
@@ -232,30 +246,6 @@ class RoomManager extends ChangeNotifier {
     return manager;
   }
 
-  Future<void> connectAsClient({
-    required String host,
-    required int port,
-    required String userId,
-    required String userName,
-    required String roomCode,
-  }) async {
-    await _socket?.close();
-    _socket = await WebSocket.connect('ws://$host:$port');
-    _listenOnSocket(_socket!);
-
-    _send({
-      'type': 'JOIN_ROOM',
-      'payload': {
-        'userId': userId,
-        'userName': userName,
-        'deviceId': _deviceId,
-        'roomCode': roomCode,
-      },
-    });
-
-    _notify();
-  }
-
   void _transformAndListen() {
     if (_server == null) return;
 
@@ -304,27 +294,9 @@ class RoomManager extends ChangeNotifier {
     final entry = _clients.entries.where((e) => e.value == socket);
     if (entry.isNotEmpty) {
       final userId = entry.first.key;
-      final wasHost = _users.where((u) => u.id == userId).any((u) => u.isHost);
       _clients.remove(userId);
       _users.removeWhere((u) => u.id == userId);
-
-      if (wasHost && _users.isNotEmpty) {
-        _users[0] = RoomUser(
-          id: _users[0].id,
-          name: _users[0].name,
-          isHost: true,
-          deviceId: _users[0].deviceId,
-        );
-      }
-
       _broadcastState();
-      _checkAutoTerminate();
-    }
-  }
-
-  void _checkAutoTerminate() {
-    if (_server != null && _users.isEmpty) {
-      endRoom();
     }
   }
 
@@ -351,6 +323,15 @@ class RoomManager extends ChangeNotifier {
       return;
     }
 
+    if (type == 'ROOM_ENDED') {
+      // Only the host may end the room; ignore it from anyone else.
+      if (_server != null || socket != _socket) return;
+      _roomEndedReason = payload['reason'] as String? ?? 'ended';
+      print('[ROOM ENDED] reason=$_roomEndedReason');
+      socket.close();
+      return;
+    }
+
     if (type == 'JOIN_ROOM') {
       if (_server == null) return;
       final userId = payload['userId'] as String?;
@@ -367,22 +348,13 @@ class RoomManager extends ChangeNotifier {
       }
       final userName = payload['userName'] as String? ?? userId;
       final deviceId = payload['deviceId'] as String? ?? '';
-      final isHost = deviceId.isNotEmpty && deviceId == _originalHostDeviceId;
 
-      if (isHost) {
-        for (int i = 0; i < _users.length; i++) {
-          _users[i] = RoomUser(
-            id: _users[i].id,
-            name: _users[i].name,
-            isHost: false,
-            deviceId: _users[i].deviceId,
-          );
-        }
-      }
-
-      // Evict stale entries with the same deviceId (reconnection from same device)
+      // Evict stale entries with the same deviceId (reconnection from same
+      // device). The host's own entry is never evicted.
       if (deviceId.isNotEmpty) {
-        final existingUsers = _users.where((u) => u.deviceId == deviceId).toList();
+        final existingUsers = _users
+            .where((u) => u.deviceId == deviceId && u.id != _userId)
+            .toList();
         for (final u in existingUsers) {
           print('[JOIN_ROOM] Removing stale entry for deviceId=${u.deviceId} userId=${u.id}');
           _users.remove(u);
@@ -395,6 +367,10 @@ class RoomManager extends ChangeNotifier {
       }
 
       // Evict stale entry with the same userId (same user reconnecting with new socket)
+      if (userId == _userId) {
+        socket.close();
+        return;
+      }
       if (_clients.containsKey(userId)) {
         print('[JOIN_ROOM] Removing stale socket for userId=$userId');
         final oldSocket = _clients.remove(userId);
@@ -409,7 +385,6 @@ class RoomManager extends ChangeNotifier {
       _users.add(RoomUser(
         id: userId,
         name: userName,
-        isHost: isHost,
         deviceId: deviceId,
       ));
       _broadcastState();
@@ -419,25 +394,16 @@ class RoomManager extends ChangeNotifier {
     if (type == 'LEAVE_ROOM') {
       if (_server == null) return;
       final userId = payload['userId'] as String?;
-      if (userId == null) return;
-      final wasHost = _users.where((u) => u.id == userId).any((u) => u.isHost);
+      if (userId == null || userId == _userId) return;
+      // A client may only remove itself.
+      if (_clients[userId] != socket) return;
       _clients.remove(userId);
       _users.removeWhere((u) => u.id == userId);
-
-      if (wasHost && _users.isNotEmpty) {
-        _users[0] = RoomUser(
-          id: _users[0].id,
-          name: _users[0].name,
-          isHost: true,
-          deviceId: _users[0].deviceId,
-        );
-      }
 
       _clientAddresses.remove(socket);
       try { socket.close(); } catch (_) {}
 
       _broadcastState();
-      _checkAutoTerminate();
       return;
     }
 
@@ -544,11 +510,7 @@ class RoomManager extends ChangeNotifier {
       } catch (_) {}
     }
 
-    // With its own client socket the host gets relays through that socket;
-    // only its own messages need the direct path.
-    final fromOwnDevice =
-        _users.any((u) => u.id == sender && u.deviceId == _deviceId);
-    if (_socket == null || fromOwnDevice) _deliverLocal(message);
+    _deliverLocal(message);
   }
 
   void _broadcastState() {
@@ -612,50 +574,37 @@ class RoomManager extends ChangeNotifier {
     _socket?.add(jsonEncode(message));
   }
 
+  /// Client: tells the host and disconnects. Host: ends the room for
+  /// everyone ([endRoom]).
   void leaveRoom() {
     if (_server != null) {
-      if (_clients.isNotEmpty) {
-        _users.removeWhere((u) => u.id == _userId);
-
-        if (_users.isNotEmpty && !_users.any((u) => u.isHost)) {
-          _users[0] = RoomUser(
-            id: _users[0].id,
-            name: _users[0].name,
-            isHost: true,
-            deviceId: _users[0].deviceId,
-          );
-        }
-
-        _broadcastState();
-        _checkAutoTerminate();
-      } else {
-        final server = _server;
-        _server = null;
-        _clients.clear();
-        _users.clear();
-        if (server != null) {
-          _trackClose(server.close(force: true));
-        }
-      }
-
-      _socket?.close();
-      _socket = null;
-    } else {
-      _send({
-        'type': 'LEAVE_ROOM',
-        'payload': {'userId': _userId, 'deviceId': _deviceId},
-      });
-      _socket?.close();
-      _socket = null;
-      _users.clear();
+      endRoom();
+      return;
     }
+    _leftLocally = true;
+    _send({
+      'type': 'LEAVE_ROOM',
+      'payload': {'userId': _userId, 'deviceId': _deviceId},
+    });
+    _socket?.close();
+    _socket = null;
+    _users.clear();
     _notify();
   }
 
-  /// Closes every client socket (so clients see onDone), the own client
-  /// socket and the server. State is cleared synchronously; the returned
-  /// future (also [closed]) completes when the server port is released.
-  Future<void> endRoom() {
+  /// Host: sends `ROOM_ENDED {reason: 'host_left'}` to every client (unless
+  /// [notifyClients] is false), then closes every client socket (so clients
+  /// see onDone) and the server. Client: closes its socket. State is cleared
+  /// synchronously; the returned future (also [closed]) completes when the
+  /// server port is released.
+  Future<void> endRoom({bool notifyClients = true}) {
+    _leftLocally = true;
+    if (_server != null && notifyClients) {
+      sendToAll({
+        'type': 'ROOM_ENDED',
+        'payload': {'reason': 'host_left'},
+      });
+    }
     final sockets = <WebSocket>{
       ..._clients.values,
       ..._clientAddresses.keys,
