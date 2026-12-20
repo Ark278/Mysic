@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../services/room_service.dart';
 import '../services/download_manager.dart';
+import '../widgets/player_panel.dart';
 import '../widgets/room_state_provider.dart';
 import 'file_picker_screen.dart';
 
@@ -15,26 +17,61 @@ class _RoomScreenState extends State<RoomScreen> {
   late RoomService _roomService;
   bool _adStarted = false;
   bool _transfersExpanded = false;
+  bool _subscribed = false;
+  bool _wasInRoom = false;
+  bool _closing = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _roomService = RoomStateProvider.of(context);
+    final service = RoomStateProvider.of(context);
+    if (_subscribed && identical(service, _roomService)) return;
+    if (_subscribed) _unsubscribe();
+    _roomService = service;
+    _wasInRoom = _roomService.currentRoom != null;
     _startHostAdvertisementIfNeeded();
     _roomService.fileTransferService.addListener(_onTransferChanged);
+    _roomService.addListener(_onRoomChanged);
+    _subscribed = true;
+  }
+
+  void _unsubscribe() {
+    _roomService.removeListener(_updateHostAdvertisement);
+    _roomService.removeListener(_onRoomChanged);
+    _roomService.fileTransferService.removeListener(_onTransferChanged);
   }
 
   @override
   void dispose() {
-    _roomService.removeListener(_updateHostAdvertisement);
-    _roomService.fileTransferService.removeListener(_onTransferChanged);
-    final serverPersists = _roomService.roomManager?.isHost == true;
-    if (!serverPersists) {
-      _roomService.stopHostAdvertisement();
-      _adStarted = false;
-    }
-    _roomService.leaveCurrentRoom();
+    if (_subscribed) _unsubscribe();
+    _roomService.stopHostAdvertisement();
+    _adStarted = false;
+    // Leaving as host ends the room for everyone. leaveCurrentRoom()
+    // notifies listeners; the tree is locked during dispose, so leave once
+    // the current frame's work is done.
+    scheduleMicrotask(_roomService.leaveCurrentRoom);
     super.dispose();
+  }
+
+  /// A client whose room ended (host left or connection lost) goes back
+  /// home and is told why.
+  void _onRoomChanged() {
+    final inRoom = _roomService.currentRoom != null;
+    if (inRoom) {
+      _wasInRoom = true;
+      return;
+    }
+    final reason = _roomService.lastEndReason;
+    if (!_wasInRoom || reason == null || _closing || !mounted) return;
+    _closing = true;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    Navigator.pop(context);
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(reason),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   void _onTransferChanged() {
@@ -66,7 +103,10 @@ class _RoomScreenState extends State<RoomScreen> {
   }
 
   void _leaveRoom() {
-    _roomService.roomManager?.leaveRoom();
+    if (_closing) return;
+    _closing = true;
+    // Host: ends the room for everyone. Client: leaves it.
+    _roomService.leaveCurrentRoom();
     Navigator.pop(context);
   }
 
@@ -103,6 +143,7 @@ class _RoomScreenState extends State<RoomScreen> {
     }
 
     final dm = _roomService.fileTransferService.downloadManager;
+    final playback = _roomService.playbackService;
 
     return Scaffold(
       appBar: AppBar(
@@ -183,6 +224,23 @@ class _RoomScreenState extends State<RoomScreen> {
                 ),
                 const SizedBox(height: 20),
 
+                // Synchronized player
+                if (playback != null) ...[
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: MediaQuery.of(context).size.height * 0.45,
+                    ),
+                    child: SingleChildScrollView(
+                      child: PlayerPanel(
+                        playback: playback,
+                        files: _roomService.fileTransferService,
+                        loadOffsetStore: _roomService.loadOffsetStore,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                ],
+
                 // Members Header
                 Row(
                   children: [
@@ -225,7 +283,7 @@ class _RoomScreenState extends State<RoomScreen> {
                 ),
 
                 // Active downloads
-                if (dm.activeTasks.isNotEmpty || dm.completedTasks.isNotEmpty)
+                if (dm.tasks.isNotEmpty)
                   _buildDownloadSection(theme, dm),
 
                 const SizedBox(height: 12),
@@ -273,7 +331,7 @@ class _RoomScreenState extends State<RoomScreen> {
   }
 
   Widget _buildDownloadSection(ThemeData theme, DownloadManager dm) {
-    final tasks = [...dm.activeTasks, ...dm.completedTasks];
+    final tasks = [...dm.activeTasks, ...dm.stoppedTasks, ...dm.completedTasks];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -297,6 +355,8 @@ class _RoomScreenState extends State<RoomScreen> {
     final isActive = task.status == DownloadStatus.downloading;
     final isDone = task.status == DownloadStatus.completed;
     final isFailed = task.status == DownloadStatus.failed;
+    final isCancelled = task.status == DownloadStatus.cancelled;
+    final files = _roomService.fileTransferService;
 
     Color statusColor;
     IconData statusIcon;
@@ -321,6 +381,10 @@ class _RoomScreenState extends State<RoomScreen> {
       statusColor = theme.colorScheme.error;
       statusIcon = Icons.error;
       statusText = task.error ?? 'Failed';
+    } else if (isCancelled) {
+      statusColor = theme.colorScheme.onSurfaceVariant;
+      statusIcon = Icons.cancel_outlined;
+      statusText = 'Cancelled';
     } else {
       statusColor = theme.colorScheme.tertiary;
       statusIcon = Icons.hourglass_bottom;
@@ -351,6 +415,19 @@ class _RoomScreenState extends State<RoomScreen> {
                 ],
               ),
             ),
+            if (isActive)
+              IconButton(
+                icon: const Icon(Icons.close_rounded),
+                tooltip: 'Cancel download',
+                onPressed: () => files.cancelDownload(task.fileId),
+              ),
+            if ((isFailed || isCancelled) &&
+                files.receivedMetadata(task.fileId) != null)
+              IconButton(
+                icon: const Icon(Icons.refresh_rounded),
+                tooltip: 'Retry download',
+                onPressed: () => files.retryDownload(task.fileId),
+              ),
           ],
         ),
       ),

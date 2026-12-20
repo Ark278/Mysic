@@ -53,6 +53,13 @@ class DownloadManager extends ChangeNotifier {
   List<DownloadTask> get activeTasks =>
       _tasks.values.where((t) => t.status == DownloadStatus.downloading).toList();
 
+  /// Downloads that failed or were cancelled (can be retried).
+  List<DownloadTask> get stoppedTasks => _tasks.values
+      .where((t) =>
+          t.status == DownloadStatus.failed ||
+          t.status == DownloadStatus.cancelled)
+      .toList();
+
   List<DownloadTask> get completedTasks =>
       _tasks.values.where((t) => t.status == DownloadStatus.completed).toList();
 
@@ -126,9 +133,12 @@ class DownloadManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Records [result], replacing an earlier result from the same receiver
+  /// for the same transfer (e.g. a failure followed by a successful retry).
   void recordTransferResult(TransferResult result) {
-    _transferResults.putIfAbsent(result.fileId, () => []);
-    _transferResults[result.fileId]!.add(result);
+    final list = _transferResults.putIfAbsent(result.fileId, () => []);
+    list.removeWhere((r) => r.receiverUserId == result.receiverUserId);
+    list.add(result);
     notifyListeners();
   }
 

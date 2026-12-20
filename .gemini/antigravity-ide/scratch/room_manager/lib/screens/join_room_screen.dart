@@ -29,12 +29,19 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
 
   Future<void> _startDiscovery() async {
     _streamSubscription?.cancel();
-    _discovery.roomsStream.listen((rooms) {
+    _streamSubscription = _discovery.roomsStream.listen((rooms) {
       if (mounted) {
         setState(() {
           _rooms = rooms;
           _isScanning = false;
           _error = null;
+        });
+      }
+    }, onError: (Object e) {
+      if (mounted) {
+        setState(() {
+          _isScanning = false;
+          _error = 'Failed to start discovery: $e';
         });
       }
     });
@@ -69,25 +76,6 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
 
   Future<void> _enterRoom(DiscoveredRoom room) async {
     final roomService = RoomStateProvider.of(context);
-
-    bool rejoined = false;
-    try {
-      rejoined = await roomService.rejoinOwnRoom(
-        host: room.hostIp,
-        port: room.port,
-      );
-    } catch (_) {
-      rejoined = false;
-    }
-    if (rejoined) {
-      roomService.setRoomName(room.name);
-      if (!mounted) return;
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(builder: (_) => const RoomScreen()),
-      );
-      return;
-    }
 
     roomService.registerRoom(Room(code: room.roomCode, members: ['You']));
     roomService.joinRoom(room.roomCode);

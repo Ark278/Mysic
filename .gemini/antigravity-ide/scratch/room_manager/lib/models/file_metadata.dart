@@ -1,4 +1,7 @@
+/// Everything a receiver needs to fetch one shared file: the transfer id,
+/// the sender's file server port, and the per-transfer token.
 class FileMetadata {
+  /// Unique id of this share (transfer). Same value as [transferId].
   final String fileId;
   final String fileName;
   final int fileSize;
@@ -8,7 +11,11 @@ class FileMetadata {
   final String senderName;
   final String? senderIp;
 
+  /// Per-transfer download token (`?token=` on the download URL).
   final String? authToken;
+
+  /// Unique id of this transfer; the download path is `/<transferId>`.
+  String get transferId => fileId;
 
   const FileMetadata({
     required this.fileId,
@@ -24,6 +31,7 @@ class FileMetadata {
 
   Map<String, dynamic> toJson() => {
     'fileId': fileId,
+    'transferId': fileId,
     'fileName': fileName,
     'fileSize': fileSize,
     'sha256Hash': sha256Hash,
@@ -35,7 +43,7 @@ class FileMetadata {
   };
 
   factory FileMetadata.fromJson(Map<String, dynamic> json) => FileMetadata(
-    fileId: json['fileId'] as String,
+    fileId: (json['transferId'] ?? json['fileId']) as String,
     fileName: json['fileName'] as String,
     fileSize: json['fileSize'] as int,
     sha256Hash: json['sha256Hash'] as String,

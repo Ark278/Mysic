@@ -8,7 +8,6 @@ import '../widgets/room_state_provider.dart';
 import '../services/room_service.dart';
 import 'create_room_screen.dart';
 import 'join_room_screen.dart';
-import 'room_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -160,52 +159,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     const SizedBox(height: 24),
 
-                    // Rejoin banner when a server is still running
-                    if (roomService.hasActiveServer) ...[
-                      Card(
-                        elevation: 0,
-                        color: theme.colorScheme.primaryContainer.withValues(alpha: 0.3),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(24),
-                          side: BorderSide(
-                            color: theme.colorScheme.primary.withValues(alpha: 0.3),
-                          ),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.all(20),
-                          child: Column(
-                            children: [
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(
-                                    Icons.wifi_tethering_rounded,
-                                    size: 20,
-                                    color: theme.colorScheme.primary,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    'Server is running',
-                                    style: theme.textTheme.labelLarge?.copyWith(
-                                      color: theme.colorScheme.primary,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 12),
-                              CustomButton(
-                                label: 'Rejoin Room',
-                                icon: Icons.meeting_room_rounded,
-                                onPressed: () => _rejoin(context, roomService),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                    ],
-
                     // Action card container
                     Card(
                       elevation: 0,
@@ -258,16 +211,6 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
       ),
-    );
-  }
-
-  Future<void> _rejoin(BuildContext context, RoomService roomService) async {
-    final success = await roomService.rejoinOwnServer();
-    if (!success) return;
-    if (!context.mounted) return;
-    Navigator.push(
-      context,
-      MaterialPageRoute(builder: (_) => const RoomScreen()),
     );
   }
 }
