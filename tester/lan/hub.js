@@ -11,7 +11,9 @@
     TIMEDOUT: [110, 'Connection timed out'],
     REFUSED: [111, 'Connection refused'],
     HOSTUNREACH: [113, 'No route to host'],
+    ACCES: [13, 'Permission denied'],
     ADDRINUSE: [98, 'Address already in use'],
+    ADDRNOTAVAIL: [99, 'Cannot assign requested address'],
     NOHOST: [7, 'No address associated with hostname'],
   };
 
@@ -54,7 +56,7 @@
 
     addDevice(id, { name, network = 'home', post }) {
       this.devices.set(id, {
-        id, name, network, post, host: this.nextHost++, listeners: new Map(), nextPort: 40000 + this.nextId,
+        id, name, network, post, host: this.nextHost++, listeners: new Map(), nextPort: 40000 + this.nextId, run: 0,
       });
     }
 
@@ -94,6 +96,7 @@
     reset(id) {
       const dev = this.devices.get(id);
       if (!dev) return;
+      dev.run++; // whatever the old app was still waiting for is not for the new one
       dev.listeners.clear();
       for (const c of [...this.conns.values()]) {
         c.ends.forEach((e, side) => { if (e.dev === dev && !e.closed) this._close(c, side); });
@@ -105,8 +108,8 @@
     removeDevice(id) {
       const dev = this.devices.get(id);
       if (!dev) return;
+      this.setNetwork(id, null); // it vanishes, without a goodbye
       this.reset(id);
-      this.setNetwork(id, null);
       dev.post = () => {};
       this.devices.delete(id);
     }
@@ -148,8 +151,9 @@
     receive(id, m) {
       const dev = this.devices.get(id);
       if (!dev) return;
-      const ok = (value) => dev.post({ t: 'res', rid: m.rid, value });
-      const fail = (err) => dev.post({ t: 'res', rid: m.rid, error: { errno: err[0], message: err[1] } });
+      const run = dev.run;
+      const ok = (value) => dev.run === run && dev.post({ t: 'res', rid: m.rid, value });
+      const fail = (err) => dev.run === run && dev.post({ t: 'res', rid: m.rid, error: { errno: err[0], message: err[1] } });
       switch (m.t) {
         case 'hello': this.reset(id); return dev.post({ t: 'welcome', info: this.info(dev) });
         case 'listen': return this._listen(dev, m, ok, fail);
@@ -169,14 +173,19 @@
 
     _listen(dev, m, ok, fail) {
       let port = m.port;
+      const at = m.address || '0.0.0.0';
+      if (port && port < 1024) return fail(ERR.ACCES);
+      if (!['0.0.0.0', '::', this.ip(dev)].includes(at) && !isLoopback(at)) return fail(ERR.ADDRNOTAVAIL);
       if (!port) do port = dev.nextPort++; while (dev.listeners.has(port));
       if (dev.listeners.has(port)) return fail(ERR.ADDRINUSE);
-      dev.listeners.set(port, { loopbackOnly: isLoopback(m.address || '') });
+      dev.listeners.set(port, { loopbackOnly: isLoopback(at) });
       ok({ port });
     }
 
     _connect(dev, m, ok, fail) {
-      const loop = isLoopback(m.host) || m.host === this.ip(dev);
+      const viaLoopback = isLoopback(m.host);
+      const loop = viaLoopback || m.host === this.ip(dev);
+      const run = dev.run;
       const later = (ms, err) => setTimeout(() => fail(err), ms);
       let target = dev;
       if (!loop) {
@@ -190,14 +199,15 @@
         }
       }
       setTimeout(() => {
+        if (dev.run !== run) return;
         if (!loop && !this._reach(dev, target)) return later(this.timers.arpMs, dev.network ? ERR.HOSTUNREACH : ERR.NETUNREACH);
         const l = target.listeners.get(m.port);
-        if (!l || (l.loopbackOnly && !loop)) {
+        if (!l || (l.loopbackOnly && !viaLoopback)) {
           this._log(dev, `was refused by ${target.name} on port ${m.port}`);
           return fail(ERR.REFUSED);
         }
-        const localIp = loop ? '127.0.0.1' : this.ip(dev);
-        const remoteIp = loop ? '127.0.0.1' : this.ip(target);
+        const localIp = viaLoopback ? '127.0.0.1' : this.ip(dev);
+        const remoteIp = viaLoopback ? '127.0.0.1' : this.ip(target);
         const localPort = dev.nextPort++;
         const end = (d) => ({ dev: d, closed: false, queue: [], bytes: 0, lastAt: 0, timer: null, rto: null, waiting: [] });
         const c = { id: 'c' + this.nextId++, loop, ends: [end(dev), end(target)] };
@@ -356,7 +366,10 @@
         const entry = { service: s, told: false, expiry: null };
         b.seen.set(s.id, entry);
         entry.timer = setTimeout(() => {
-          if (!this.services.includes(s) || !visible(s)) return b.seen.delete(s.id);
+          if (!this.services.includes(s) || !visible(s)) {
+            clearTimeout(entry.expiry);
+            return b.seen.delete(s.id);
+          }
           entry.told = true;
           b.dev.post({ t: 'service', id: b.id, event: 'found', service: this._describe(s) });
           if (s.dev !== b.dev) this._log(b.dev, `found “${s.name}” from ${s.dev.name}`);

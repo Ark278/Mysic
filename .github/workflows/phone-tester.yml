@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: phone-tester-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -32,6 +32,9 @@ jobs:
 
       - name: Test the simulated network
         run: node --test tester/test/hub.test.js
+
+      - name: Check the network checks against real dart:io
+        run: dart tester/test/probe/bin/real.dart
 
       - name: Build
         run: dart tester/build.dart --app .gemini/antigravity-ide/scratch/room_manager --name Mysic

@@ -8,6 +8,12 @@
 </head>
 <body>
 <span id="boot">Starting the app…</span>
+<script>
+// Flutter picks its phone look and behaviour from these.
+for (const [k, v] of [['platform', 'Linux armv8l'], ['userAgent', navigator.userAgent.replace(/\([^)]*\)/, '(Linux; Android 14; Tester)')]]) {
+  Object.defineProperty(navigator, k, { get: () => v });
+}
+</script>
 <script src="samples.js"></script>
 <script src="../lan/device.js"></script>
 <script src="flutter_bootstrap.js" async></script>

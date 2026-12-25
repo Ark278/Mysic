@@ -8,6 +8,7 @@ const [url = 'http://localhost:8080/', shots] = process.argv.slice(2);
 (async () => {
   const browser = await chromium.launch({ args: ['--autoplay-policy=document-user-activation-required'] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 1100 } });
+  await page.addInitScript(() => { window.VLAN_SEMANTICS = true; });
   const step = async (name, f) => {
     try { await f(); console.log('ok   ' + name); } catch (e) {
       console.log('FAIL ' + name); for (const n of [1, 2]) console.log(`--- screen ${n}\n` + await screen(n));
@@ -18,12 +19,10 @@ const [url = 'http://localhost:8080/', shots] = process.argv.slice(2);
   };
   const root = (n) => page.locator(`article[aria-label="Phone ${n}"]`);
   const phone = (n) => root(n).frameLocator('iframe');
-  const log = (n) => root(n).locator('pre.log').evaluate((e) => [...e.children].map((d) => d.textContent).join('\n'));
+  const log = (n) => root(n).locator('pre.lines').evaluate((e) => [...e.children].map((d) => d.textContent).join('\n'));
   const button = (n, name) => phone(n).getByRole('button', { name }).first();
   const wifi = (n, name) => root(n).getByRole('radio', { name, exact: true }).check({ force: true });
   const ready = async (n) => {
-    // Flutter draws on a canvas; this turns on the text a screen reader gets.
-    await phone(n).locator('flt-semantics-placeholder').dispatchEvent('click', {}, { timeout: 60000 });
     await button(n, 'Join Room').waitFor();
   };
   const tap = (n, name) => button(n, name).click({ force: true }); // the app marks some working buttons as disabled
@@ -72,6 +71,20 @@ const [url = 'http://localhost:8080/', shots] = process.argv.slice(2);
   await step('leave: the room closes for everyone', async () => {
     await tap(1, 'Leave Room');
     await shows(2, /Tap to set save folder/);
+  });
+  await step('settings and files belong to one phone and survive a restart', async () => {
+    const enter = async (n) => { await tap(n, 'Create Room'); await shows(n, /Enter Room/); await page.waitForTimeout(600); await tap(n, 'Enter Room'); await shows(n, /Sync offset/); };
+    await enter(1);
+    await tap(1, '+10 ms');
+    await shows(1, /\+10 ms\s+\+10 ms/);
+    for (const n of [1, 2]) { await root(n).getByRole('button', { name: 'Restart' }).click(); await page.waitForTimeout(500); await ready(n); }
+    for (const n of [1, 2]) await enter(n);
+    await shows(1, /\+10 ms\s+\+10 ms/);
+    await shows(2, /^0 ms$/m);
+    for (const n of [1, 2]) await tap(n, 'Leave Room');
+    await root(1).getByRole('button', { name: 'Erase app data' }).click();
+    await page.waitForTimeout(500);
+    await ready(1);
   });
   await step('no Wi-Fi: nothing to join', async () => {
     await wifi(1, 'Wi-Fi off');

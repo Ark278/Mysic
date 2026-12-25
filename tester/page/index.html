@@ -45,8 +45,8 @@ details{margin-top:8px}
 summary{cursor:pointer;font-weight:600;font-size:14px;min-height:44px;display:flex;align-items:center;gap:8px}
 summary::before{content:"+";font-weight:800;width:12px}
 details[open]>summary::before{content:"–"}
-.log{height:200px;overflow:auto;background:var(--field);border-radius:12px;padding:10px 12px;margin:0;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
-.log .error,.log .warn{color:var(--bad)}
+.lines{height:200px;overflow:auto;background:var(--field);border-radius:12px;padding:10px 12px;margin:0;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.lines .error,.lines .warn{color:var(--bad)}
 .lower{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:40px;padding-block:24px 48px;background:var(--field)}
 #feed{list-style:none;margin:0;padding:0;height:260px;overflow:auto}
 #feed li{display:grid;grid-template-columns:72px minmax(0,1fr);gap:8px;padding:4px 0;font-size:15px}
@@ -112,6 +112,7 @@ details[open]>summary::before{content:"–"}
       const p = phones.get(e.device);
       if (e.bytes) {
         pulse(e.device); pulse(e.to);
+        if (e.bytes < 1024) return; // small talk such as clock pings shows on the map only
         // One line per burst of traffic, not one per message.
         const key = e.device + e.to;
         if (!transfer || transfer.key !== key || Date.now() - transfer.at > 1500) {
@@ -133,7 +134,7 @@ details[open]>summary::before{content:"–"}
     let n = 1;
     while (phones.has('p' + n)) n++;
     const id = 'p' + n;
-    const p = { id, n, name: 'Phone ' + n, network: 'home' };
+    const p = { id, n, name: 'Phone ' + n, network: 'home', saved: new Map() };
     phones.set(id, p);
 
     p.root = el('article', 'phone');
@@ -165,23 +166,29 @@ details[open]>summary::before{content:"–"}
       seg.append(l);
     }
     const restart = el('button', '', 'Restart');
-    restart.title = 'Closes the app and opens it again, with empty storage';
-    restart.onclick = () => { hub.reset(id); feed(`${p.name} restarted the app`); p.log.replaceChildren(); p.frame.src = 'phone/index.html'; };
+    restart.title = 'Closes the app and opens it again. Its files and settings stay.';
+    const reopen = (what) => { hub.reset(id); feed(`${p.name} ${what}`); p.log.replaceChildren(); p.frame.src = 'phone/index.html'; };
+    restart.onclick = () => reopen('restarted the app');
     under.append(seg, restart);
 
     const details = el('details');
     const summary = el('summary', '', 'App log');
-    p.log = el('pre', 'log');
+    p.log = el('pre', 'lines');
     p.log.tabIndex = 0;
     details.append(summary, p.log);
     p.root.append(body, under, details);
+    const wipe = el('button', '', 'Erase app data');
+    wipe.onclick = () => { p.saved.clear(); reopen('erased the app data and restarted'); };
+    const extra = el('div', 'under');
+    extra.append(wipe);
+    p.root.append(extra);
     if (n > 2) {
       const remove = el('button', '', 'Remove this phone');
       remove.onclick = () => { hub.removeDevice(id); phones.delete(id); p.root.remove(); refresh(); };
-      p.root.append(remove);
+      extra.append(remove);
     }
 
-    hub.addDevice(id, { name: p.name, network: 'home', post: (m) => send(p, m) });
+    hub.addDevice(id, { name: p.name, network: 'home', post: (m) => send(p, m.t === 'welcome' ? { ...m, saved: [...p.saved] } : m) });
     $('phones').append(p.root);
     p.frame.src = 'phone/index.html';
     refresh();
@@ -196,7 +203,9 @@ details[open]>summary::before{content:"–"}
     if (!m) return;
     for (const p of phones.values()) {
       if (p.frame.contentWindow !== e.source) continue;
-      if (m.t === 'log') addLog(p, m); else hub.receive(p.id, m);
+      if (m.t === 'log') addLog(p, m);
+      else if (m.t === 'save') { if (m.value == null) p.saved.delete(m.key); else p.saved.set(m.key, m.value); }
+      else hub.receive(p.id, m);
     }
   });
 

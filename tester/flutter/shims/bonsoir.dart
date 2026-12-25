@@ -36,9 +36,12 @@ abstract class _Action<T extends BonsoirEvent> extends BonsoirAction<T> {
 
   void hangUp();
 
+  T stoppedEvent();
+
   @override
   Future<void> stop() async {
     if (_stopped) return;
+    if (events != null) emit(stoppedEvent());
     _stopped = true;
     hangUp();
   }
@@ -64,6 +67,9 @@ class _Broadcast extends _Action<BonsoirBroadcastEvent> {
     if (live.name != service.name) emit(BonsoirBroadcastNameAlreadyExistsEvent(service: actual));
     emit(BonsoirBroadcastStartedEvent(service: actual));
   }
+
+  @override
+  BonsoirBroadcastEvent stoppedEvent() => BonsoirBroadcastStoppedEvent(service: service);
 
   @override
   void hangUp() => _live?.stop();
@@ -98,8 +104,16 @@ class _Discovery extends _Action<BonsoirDiscoveryEvent> with ServiceResolver {
   void _onEvent(String event, JSObject raw) {
     final service = _service(raw.dartify());
     if (event == 'found') {
-      _found[service.name] = service;
-      emit(BonsoirDiscoveryServiceFoundEvent(service: service));
+      // Android first reports a bare name. Port and attributes come with the
+      // resolve, or with a later update if the app does not resolve.
+      final bare = service.copyWith(port: 0, attributes: const {});
+      _found[service.name] = bare;
+      emit(BonsoirDiscoveryServiceFoundEvent(service: bare));
+      Timer(const Duration(milliseconds: 400), () {
+        if (!identical(_found[service.name], bare)) return;
+        final named = _found[service.name] = bare.copyWith(attributes: service.attributes);
+        emit(BonsoirDiscoveryServiceUpdatedEvent(service: named));
+      });
     } else {
       emit(BonsoirDiscoveryServiceLostEvent(service: _found.remove(service.name) ?? service));
     }
@@ -111,6 +125,7 @@ class _Discovery extends _Action<BonsoirDiscoveryEvent> with ServiceResolver {
       final resolved = _service((await vlan.resolve(service.name, service.type).toDart).dartify());
       if (_found.containsKey(resolved.name)) _found[resolved.name] = resolved;
       emit(BonsoirDiscoveryServiceResolvedEvent(service: resolved));
+      emit(BonsoirDiscoveryServiceUpdatedEvent(service: resolved)); // recent Android versions follow up
     } catch (_) {
       emit(const BonsoirDiscoveryServiceResolveFailedEvent());
     }
@@ -118,4 +133,7 @@ class _Discovery extends _Action<BonsoirDiscoveryEvent> with ServiceResolver {
 
   @override
   void hangUp() => _live?.stop();
+
+  @override
+  BonsoirDiscoveryEvent stoppedEvent() => const BonsoirDiscoveryStoppedEvent();
 }

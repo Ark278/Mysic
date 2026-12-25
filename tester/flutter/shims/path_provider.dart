@@ -11,13 +11,14 @@ class _Paths extends PathProviderPlatform {
   @override
   Future<String?> getApplicationSupportPath() async => '/data/user/0/app/files';
   @override
-  Future<String?> getApplicationDocumentsPath() async => '/data/user/0/app/files';
+  Future<String?> getApplicationDocumentsPath() async => '/data/user/0/app/app_flutter';
   @override
-  Future<String?> getExternalStoragePath() async => '/storage/emulated/0';
+  Future<String?> getExternalStoragePath() async => '/storage/emulated/0/Android/data/app/files';
   @override
-  Future<String?> getDownloadsPath() async => '/storage/emulated/0/Download';
+  Future<String?> getDownloadsPath() async => '/storage/emulated/0/Android/data/app/files/downloads';
   @override
-  Future<List<String>?> getExternalCachePaths() async => ['/data/user/0/app/cache'];
+  Future<List<String>?> getExternalCachePaths() async => ['/storage/emulated/0/Android/data/app/cache'];
   @override
-  Future<List<String>?> getExternalStoragePaths({StorageDirectory? type}) async => ['/storage/emulated/0'];
+  Future<List<String>?> getExternalStoragePaths({StorageDirectory? type}) async =>
+      ['/storage/emulated/0/Android/data/app/files'];
 }

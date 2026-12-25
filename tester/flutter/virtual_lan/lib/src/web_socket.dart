@@ -5,9 +5,29 @@ import 'dart:typed_data';
 
 import 'http.dart';
 import 'lan.dart';
+import 'sink.dart';
 import 'sockets.dart';
 
-abstract class WebSocketTransformer {
+class WebSocketTransformer extends StreamTransformerBase<HttpRequest, WebSocket> {
+  WebSocketTransformer({
+    this.protocolSelector,
+    io.CompressionOptions compression = io.CompressionOptions.compressionDefault,
+    int? maxPayloadLength,
+  });
+
+  final Function(List<String> protocols)? protocolSelector;
+
+  @override
+  Stream<WebSocket> bind(Stream<HttpRequest> stream) {
+    final out = StreamController<WebSocket>();
+    stream.listen(
+      (r) => upgrade(r, protocolSelector: protocolSelector).then(out.add, onError: out.addError),
+      onError: out.addError,
+      onDone: out.close,
+    );
+    return out.stream;
+  }
+
   static bool isUpgradeRequest(io.HttpRequest request) => request is UpgradableRequest && request.wantsWebSocket;
 
   static Future<WebSocket> upgrade(
@@ -41,6 +61,10 @@ abstract class WebSocketTransformer {
 /// Message frames travel as they are: `text`, `binary`, `ping`, `pong`, `bye`.
 class WebSocket extends Stream<dynamic> implements io.WebSocket {
   WebSocket._(this.protocol);
+
+  factory WebSocket.fromUpgradedSocket(io.Socket socket,
+          {String? protocol, bool? serverSide, io.CompressionOptions? compression, int? maxPayloadLength}) =>
+      notSimulated('WebSocket.fromUpgradedSocket');
 
   static const int connecting = 0;
   static const int open = 1;
@@ -119,7 +143,8 @@ class WebSocket extends Stream<dynamic> implements io.WebSocket {
       case 'binary':
         _in.add(data as Uint8List);
       case 'ping':
-        _link.send('pong').ignore();
+        // dart:io answers only while someone is reading the socket.
+        if (_in.hasListener && !_in.isPaused) _link.send('pong').ignore();
       case 'pong':
         _pong?.cancel();
         _schedulePing();
@@ -127,7 +152,7 @@ class WebSocket extends Stream<dynamic> implements io.WebSocket {
         final m = data as Map;
         _finish((m['code'] as num?)?.toInt() ?? io.WebSocketStatus.noStatusReceived, m['reason'] as String? ?? '');
         // Answer the close, then hang up.
-        if (_outCode == null) _link.send('bye', {'code': closeCode, 'reason': ''}).ignore();
+        if (_outCode == null) _link.send('bye', {'code': closeCode, 'reason': closeReason}).ignore();
         _link.close();
     }
   }
@@ -176,7 +201,10 @@ class WebSocket extends Stream<dynamic> implements io.WebSocket {
     if (every == null || readyState != open) return;
     _ping = Timer(every, () {
       _link.send('ping').ignore();
-      _pong = Timer(every, () => close(io.WebSocketStatus.goingAway));
+      _pong = Timer(every, () {
+        _link.close();
+        _finish(io.WebSocketStatus.goingAway, '');
+      });
     });
   }
 
@@ -185,7 +213,8 @@ class WebSocket extends Stream<dynamic> implements io.WebSocket {
     if (data is! String && data is! List<int>) {
       throw ArgumentError('A WebSocket message must be a String or List<int>, not ${data.runtimeType}');
     }
-    if (readyState != open) return; // dart:io drops these too
+    if (_outCode != null) throw StateError('StreamSink is closed');
+    if (readyState != open) return; // the other side hung up; dart:io drops these
     final payload = data is String ? data : Uint8List.fromList(data as List<int>);
     _tail = _tail.then((_) => _link.send(data is String ? 'text' : 'binary', payload)).catchError((_) {});
   }
@@ -210,6 +239,9 @@ class WebSocket extends Stream<dynamic> implements io.WebSocket {
 
   @override
   Future close([int? code, String? reason]) {
+    if (code != null && (code < 1000 || (code >= 1004 && code <= 1006) || (code > 1011 && code < 3000) || code > 4999)) {
+      throw io.WebSocketException('Reserved status code $code');
+    }
     if (readyState == open) {
       readyState = closing;
       _outCode = code ?? io.WebSocketStatus.noStatusReceived;

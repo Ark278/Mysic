@@ -1,12 +1,14 @@
-/// Phone storage held in memory. Each virtual phone has its own, and it is
-/// wiped when the app restarts.
+/// Phone storage held in memory. Each virtual phone has its own. The page keeps
+/// a copy, so files survive a restart of the app but not a reload of the page.
 library;
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' as io;
+import 'dart:js_interop';
 import 'dart:typed_data';
 
+import 'lan.dart';
 import 'sink.dart';
 
 class _Node {
@@ -15,8 +17,33 @@ class _Node {
   DateTime modified;
 }
 
-final Map<String, _Node> _files = {};
+final Map<String, _Node> _files = {
+  for (final e in savedByPhone('file:').entries) e.key: _Node(e.value as Uint8List),
+};
+
+void _setFile(String path, _Node node) {
+  _files[path] = node;
+  _keep(path, node);
+}
+
+void _keep(String path, _Node node) => vlan.save('file:$path', node.bytes.toJS);
+
+_Node? _dropFile(String path) {
+  vlan.save('file:$path', null);
+  return _files.remove(path);
+}
+
+/// The folders an Android app may write to.
+const _writable = ['/data/user/0/app', '/storage/emulated/0'];
+
+void _checkWritable(String abs, String op, String path) {
+  if (!_writable.any((w) => abs == w || _inside(abs, w))) {
+    throw io.FileSystemException(op, path, const io.OSError('Read-only file system', 30));
+  }
+}
+
 final Set<String> _dirs = {
+  ...savedByPhone('dir:').keys,
   '/',
   '/data',
   '/data/user',
@@ -24,9 +51,16 @@ final Set<String> _dirs = {
   '/data/user/0/app',
   '/data/user/0/app/cache',
   '/data/user/0/app/files',
+  '/data/user/0/app/app_flutter',
   '/storage',
   '/storage/emulated',
   '/storage/emulated/0',
+  '/storage/emulated/0/Android',
+  '/storage/emulated/0/Android/data',
+  '/storage/emulated/0/Android/data/app',
+  '/storage/emulated/0/Android/data/app/cache',
+  '/storage/emulated/0/Android/data/app/files',
+  '/storage/emulated/0/Android/data/app/files/downloads',
   '/storage/emulated/0/Download',
   '/storage/emulated/0/Music',
   '/storage/emulated/0/Documents',
@@ -56,7 +90,11 @@ const _noEntry = io.OSError('No such file or directory', 2);
 Never _missing(String op, String path) => throw io.PathNotFoundException(path, _noEntry, op);
 
 void _makeDir(String abs) {
-  for (var p = abs; _dirs.add(p); p = _parent(p)) {}
+  if (_dirs.contains(abs)) return;
+  _checkWritable(abs, 'Creation failed', abs);
+  for (var p = abs; _dirs.add(p); p = _parent(p)) {
+    vlan.save('dir:$p', true.toJS);
+  }
 }
 
 bool _inside(String path, String dir) => path != dir && path.startsWith(dir == '/' ? '/' : '$dir/');
@@ -65,7 +103,7 @@ bool _inside(String path, String dir) => path != dir && path.startsWith(dir == '
 String storeFile(String path, Uint8List bytes) {
   final abs = _abs(path);
   _makeDir(_parent(abs));
-  _files[abs] = _Node(bytes);
+  _setFile(abs, _Node(bytes));
   return abs;
 }
 
@@ -146,20 +184,22 @@ class File extends FileSystemEntity implements io.File {
 
   void _put(Uint8List bytes, io.FileMode mode) {
     if (!_dirs.contains(_parent(_key))) _missing('Cannot open file', path);
+    _checkWritable(_key, 'Cannot open file', path);
     final old = _files[_key];
     if (old != null && (mode == io.FileMode.append || mode == io.FileMode.writeOnlyAppend)) {
       old.bytes = Uint8List(old.bytes.length + bytes.length)
         ..setAll(0, old.bytes)
         ..setAll(old.bytes.length, bytes);
       old.modified = DateTime.now();
+      _keep(_key, old);
     } else {
-      _files[_key] = _Node(bytes);
+      _setFile(_key, _Node(bytes));
     }
   }
 
   @override
   void deleteSync({bool recursive = false}) {
-    if (_files.remove(_key) == null) _missing('Cannot delete file', path);
+    if (_dropFile(_key) == null) _missing('Cannot delete file', path);
   }
 
   @override
@@ -167,8 +207,9 @@ class File extends FileSystemEntity implements io.File {
     final node = _need('Cannot rename file to $newPath');
     final to = _abs(newPath);
     if (!_dirs.contains(_parent(to))) _missing('Cannot rename file to $newPath', path);
-    _files.remove(_key);
-    _files[to] = node;
+    _checkWritable(to, 'Cannot rename file to $newPath', path);
+    _dropFile(_key);
+    _setFile(to, node);
     return File(newPath);
   }
 
@@ -310,6 +351,7 @@ class _FileSink with SinkBase {
     if (node != null) {
       node.bytes = _buffer.toBytes();
       node.modified = DateTime.now();
+      _keep(_file._key, node);
     }
   }
 
@@ -348,21 +390,26 @@ class Directory extends FileSystemEntity implements io.Directory {
     if (busy && !recursive) {
       throw io.FileSystemException('Deletion failed', path, const io.OSError('Directory not empty', 39));
     }
-    _files.removeWhere((p, _) => _inside(p, _key));
-    _dirs.removeWhere((p) => p == _key || _inside(p, _key));
+    _files.keys.where((p) => _inside(p, _key)).toList().forEach(_dropFile);
+    for (final p in _dirs.where((p) => p == _key || _inside(p, _key)).toList()) {
+      _dirs.remove(p);
+      vlan.save('dir:$p', null);
+    }
   }
 
   @override
   Directory renameSync(String newPath) {
     if (!existsSync()) _missing('Rename failed', path);
     final from = _key, to = _abs(newPath);
+    _checkWritable(to, 'Rename failed', path);
     String move(String p) => to + p.substring(from.length);
     for (final p in _files.keys.where((p) => _inside(p, from)).toList()) {
-      _files[move(p)] = _files.remove(p)!;
+      _setFile(move(p), _dropFile(p)!);
     }
     for (final p in _dirs.where((p) => p == from || _inside(p, from)).toList()) {
       _dirs.remove(p);
-      _dirs.add(move(p));
+      vlan.save('dir:$p', null);
+      _makeDir(move(p));
     }
     return Directory(newPath);
   }

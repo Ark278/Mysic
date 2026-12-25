@@ -9,7 +9,7 @@
   const listeners = new Map(); // port -> onConnection
   const conns = new Map(); // "id/side" -> Conn
   const browses = new Map();
-  const early = new Map(); // service events that beat the browse reply
+  let openSheet = null; // closes the picker on show
   let nextRid = 1;
   let welcomed;
 
@@ -64,9 +64,13 @@
   window.addEventListener('message', (ev) => {
     if (ev.source !== window.parent || !ev.data || !ev.data.vlan) return;
     const m = ev.data.vlan;
-    if (m.t === 'welcome') { VLAN.info = m.info; welcomed(m.info); }
+    if (m.t === 'welcome') {
+      VLAN.info = m.info;
+      for (const [k, v] of m.saved || []) VLAN.saved.set(k, v);
+      welcomed(m.info);
+    }
     else if (m.t === 'net') { VLAN.info = m.info; VLAN.onNetwork.forEach((f) => f(m.info)); }
-    else if (m.t === 'back') VLAN.onBack && VLAN.onBack();
+    else if (m.t === 'back') { if (openSheet) openSheet(null); else if (VLAN.onBack) VLAN.onBack(); }
     else if (m.t === 'res') {
       const p = pending.get(m.rid);
       pending.delete(m.rid);
@@ -84,15 +88,18 @@
     } else if (m.t === 'service') {
       const f = browses.get(m.id);
       if (f) f(m.event, m.service);
-      else if (early) early.set(m.id, (early.get(m.id) || []).concat([[m.event, m.service]]));
     }
   });
 
   const VLAN = window.VLAN = {
     info: null,
+    showSemantics: !!window.VLAN_SEMANTICS, // set by test scripts
     ready: new Promise((r) => { welcomed = r; }),
     onNetwork: [],
     onBack: null,
+    /** What this phone kept from before the app was restarted. */
+    saved: new Map(),
+    save(key, value) { post({ t: 'save', key, value }); },
 
     async listen(port, address, onConnection) {
       const r = await call({ t: 'listen', port, address });
@@ -113,8 +120,6 @@
     async browse(type, onEvent) {
       const r = await call({ t: 'browse', type });
       browses.set(r.id, onEvent);
-      (early.get(r.id) || []).forEach((e) => onEvent(e[0], e[1]));
-      early.delete(r.id);
       return { stop() { browses.delete(r.id); post({ t: 'unbrowse', id: r.id }); } };
     },
 
@@ -142,7 +147,8 @@
       const b = document.createElement('b');
       b.textContent = title;
       box.append(b);
-      const done = (v) => { el.remove(); resolve(v); };
+      const done = openSheet = (v) => { openSheet = null; el.remove(); resolve(v); };
+      el.addEventListener('keydown', (e) => { if (e.key === 'Escape') done(null); });
       for (const [label, note, value] of options.concat([['Cancel', '', null]])) {
         const btn = document.createElement('button');
         btn.textContent = label;
@@ -195,7 +201,7 @@
       try { post({ t: 'log', level, text: args.map(String).join(' ').slice(0, 4000) }); } catch (_) { /* unprintable */ }
     };
   }
-  window.addEventListener('error', (e) => post({ t: 'log', level: 'error', text: String(e.message) }));
+  window.addEventListener('error', (e) => post({ t: 'log', level: 'error', text: String((e.error && e.error.stack) || e.message).slice(0, 4000) }));
   window.addEventListener('unhandledrejection', (e) => post({ t: 'log', level: 'error', text: String(e.reason) }));
 
   if (window.parent === window) document.title = 'Open the tester page, not this file';

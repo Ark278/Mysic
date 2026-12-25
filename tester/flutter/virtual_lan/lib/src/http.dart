@@ -3,6 +3,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' as io;
 import 'dart:typed_data';
 
@@ -16,7 +17,17 @@ class Headers implements io.HttpHeaders {
   }
 
   final Map<String, List<String>> _values = {};
-  Map<String, List<String>> toWire() => _values;
+  bool _sent = false;
+
+  /// The headers as sent. From here on they cannot change.
+  Map<String, List<String>> toWire() {
+    _sent = true;
+    return _values;
+  }
+
+  void _check() {
+    if (_sent) throw const io.HttpException('HTTP headers are not mutable');
+  }
 
   static String _text(Object v) => v is DateTime ? io.HttpDate.format(v) : '$v';
 
@@ -33,6 +44,7 @@ class Headers implements io.HttpHeaders {
 
   @override
   void add(String name, Object value, {bool preserveHeaderCase = false}) {
+    _check();
     (_values[name.toLowerCase()] ??= []).addAll(value is Iterable ? value.map((v) => _text(v as Object)) : [_text(value)]);
   }
 
@@ -52,7 +64,10 @@ class Headers implements io.HttpHeaders {
   }
 
   @override
-  void removeAll(String name) => _values.remove(name.toLowerCase());
+  void removeAll(String name) {
+    _check();
+    _values.remove(name.toLowerCase());
+  }
 
   @override
   void forEach(void Function(String name, List<String> values) action) => _values.forEach(action);
@@ -61,7 +76,10 @@ class Headers implements io.HttpHeaders {
   void noFolding(String name) {}
 
   @override
-  void clear() => _values.clear();
+  void clear() {
+    _check();
+    _values.clear();
+  }
 
   @override
   int get contentLength => int.tryParse(value('content-length') ?? '') ?? -1;
@@ -241,12 +259,13 @@ class _Request extends Stream<Uint8List> implements UpgradableRequest {
   }
 
   void onClosed(io.OSError? error) {
+    _closed = true;
     if (_upgraded != null) return _upgradedClosed!(error);
     if (!_in.isClosed) {
       _in.addError(_cutOff(uri));
       _in.close();
     }
-    response.lost(error);
+    response.lost();
   }
 
   final Link link;
@@ -254,6 +273,7 @@ class _Request extends Stream<Uint8List> implements UpgradableRequest {
   final StreamController<Uint8List> _in = StreamController();
   void Function(String, Object?)? _upgraded;
   void Function(io.OSError?)? _upgradedClosed;
+  bool _closed = false;
 
   @override
   bool get wantsWebSocket => headers.value('upgrade')?.toLowerCase() == 'websocket';
@@ -263,6 +283,7 @@ class _Request extends Stream<Uint8List> implements UpgradableRequest {
     _upgraded = onData;
     _upgradedClosed = onClose;
     _release();
+    if (_closed) scheduleMicrotask(() => onClose(null));
     return link;
   }
 
@@ -314,6 +335,10 @@ mixin _Body on SinkBase {
 
   void sendHead();
 
+  /// As in dart:io: Latin-1, unless the content type names a charset.
+  @override
+  Encoding get encoding => Encoding.getByName(headers.contentType?.charset ?? 'iso-8859-1') ?? latin1;
+
   Future<void> _head() async {
     if (_headSent) return;
     _headSent = true;
@@ -356,8 +381,15 @@ class _Response with SinkBase, _Body implements io.HttpResponse {
   Uri? get bodyUri => null;
   @override
   final Headers headers = Headers();
+  int _status = io.HttpStatus.ok;
   @override
-  int statusCode = io.HttpStatus.ok;
+  int get statusCode => _status;
+  @override
+  set statusCode(int code) {
+    if (_headSent) throw StateError('Header already sent');
+    _status = code;
+  }
+
   String? _reason;
   @override
   String get reasonPhrase => _reason ?? _reasons[statusCode] ?? 'Status $statusCode';
@@ -365,8 +397,18 @@ class _Response with SinkBase, _Body implements io.HttpResponse {
   set reasonPhrase(String v) => _reason = v;
   @override
   bool persistentConnection = true;
+  Duration? _deadline;
+  Timer? _cut;
   @override
-  Duration? deadline;
+  Duration? get deadline => _deadline;
+  @override
+  set deadline(Duration? d) {
+    _cut?.cancel();
+    _deadline = d;
+    if (d != null && !_gone) _cut = Timer(d, link.close);
+  }
+
+  bool _gone = false;
   @override
   bool bufferOutput = true;
   @override
@@ -385,17 +427,30 @@ class _Response with SinkBase, _Body implements io.HttpResponse {
   }
 
   @override
+  Future<void> sinkWrite(Uint8List data) => _quietly(() => super.sinkWrite(data));
+
+  @override
   Future<void> sinkClose() async {
-    await finishBody();
+    await _quietly(finishBody);
+    _cut?.cancel();
     // The client closes the connection once it has read the body.
     _release();
   }
 
-  void lost(io.OSError? error) {
-    // Like dart:io, a client that goes away does not make done fail, unless
-    // the network itself did.
-    if (error == null) return sinkFinish();
-    sinkFail(io.SocketException(error.message, osError: error));
+  /// As in dart:io, writing to a client that has gone away is not an error.
+  Future<void> _quietly(Future<void> Function() step) async {
+    if (_gone) return;
+    try {
+      await step();
+    } on io.SocketException {
+      _gone = true;
+    }
+  }
+
+  void lost() {
+    _gone = true;
+    _cut?.cancel();
+    sinkDone();
   }
 
   @override

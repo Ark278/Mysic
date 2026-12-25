@@ -35,6 +35,11 @@ mixin SinkBase implements io.IOSink {
     }
   }
 
+  /// Completes [done]; further writes are still accepted and dropped.
+  void sinkDone() {
+    if (!_finished.isCompleted) _finished.complete();
+  }
+
   /// Marks the sink finished without waiting for queued data.
   void sinkFinish() {
     _closing = true;

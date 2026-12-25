@@ -147,7 +147,13 @@ class Listener {
       js = await vlan.listen(port, name, ((LanConn c) => onLink(Link(c, localPort: js.port))).toJS).toDart;
       return Listener._(js, addr);
     } catch (e) {
-      throw io.SocketException('Failed to create server socket', osError: osError(e), address: addr, port: port);
+      var os = osError(e);
+      if (os.errorCode == 98) {
+        // The port is taken by this same app, which dart:io notices itself.
+        os = const io.OSError('The shared flag to bind() needs to be `true` if binding multiple times '
+            'on the same (address, port) combination.');
+      }
+      throw io.SocketException('Failed to create server socket', osError: os, address: addr, port: port);
     }
   }
 }
@@ -156,16 +162,22 @@ class Socket extends Stream<Uint8List> with SinkBase implements io.Socket {
   Socket._(this._link) {
     done.ignore();
     _link.listen((kind, data) {
-      if (kind == 'bytes') _in.add(data as Uint8List);
+      if (kind == 'bytes' && !_in.isClosed) _in.add(data as Uint8List);
+      if (kind == 'eof') {
+        _theyFinished = true;
+        if (!_in.isClosed) _in.close();
+        if (_weFinished) _link.close();
+      }
     }, (error) {
+      if (_in.isClosed && _weFinished) return;
       if (error != null) {
         final e = io.SocketException(error.message, osError: error, address: remoteAddress, port: remotePort);
-        _in.addError(e);
+        if (!_in.isClosed) _in.addError(e);
         sinkFail(e);
       } else {
         sinkFinish();
       }
-      _in.close();
+      if (!_in.isClosed) _in.close();
     });
   }
 
@@ -173,6 +185,18 @@ class Socket extends Stream<Uint8List> with SinkBase implements io.Socket {
 
   final Link _link;
   final StreamController<Uint8List> _in = StreamController();
+  bool _weFinished = false;
+  bool _theyFinished = false;
+
+  static Future<io.ConnectionTask<Socket>> startConnect(host, int port, {sourceAddress, int sourcePort = 0}) async {
+    var cancelled = false;
+    final socket = connect(host, port).then((s) {
+      if (!cancelled) return s;
+      s.destroy();
+      throw const io.SocketException('Connection attempt cancelled');
+    });
+    return io.ConnectionTask.fromSocket(socket, () => cancelled = true);
+  }
 
   static Future<Socket> connect(host, int port, {sourceAddress, int sourcePort = 0, Duration? timeout}) async =>
       Socket._(await openLink(host as Object, port, {'proto': 'tcp'}, timeout: timeout));
@@ -182,8 +206,10 @@ class Socket extends Stream<Uint8List> with SinkBase implements io.Socket {
 
   @override
   Future<void> sinkClose() async {
-    _link.close();
-    if (!_in.isClosed) unawaited(_in.close());
+    // As with TCP, this ends sending only: the other side can still answer.
+    _weFinished = true;
+    await _link.send('eof');
+    if (_theyFinished) _link.close();
   }
 
   @override

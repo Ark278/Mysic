@@ -12,6 +12,9 @@ external VLan get vlan;
 extension type VLan._(JSObject _) implements JSObject {
   external JSPromise<LanInfo> get ready;
   external LanInfo get info;
+  external bool? get showSemantics;
+  external JSObject get saved;
+  external void save(String key, JSAny? value);
   external set onBack(JSFunction? f);
   external JSPromise<LanListener> listen(int port, String address, JSFunction onConnection);
   external JSPromise<LanConn> connect(String host, int port, JSAny? meta);
@@ -21,6 +24,17 @@ extension type VLan._(JSObject _) implements JSObject {
   external JSPromise<JSArray<PickedFile>?> pickFiles(JSArray<JSString> extensions, bool multiple);
   external JSPromise<JSString?> pickFolder();
 }
+
+@JS('Array.from')
+external JSArray<JSArray<JSAny?>> _entries(JSObject map);
+
+/// What the phone kept when the app was last closed.
+Map<String, Object?> savedByPhone(String prefix) => {
+      for (final e in _entries(vlan.saved).toDart)
+        if ((e.toDart[0]! as JSString).toDart.startsWith(prefix))
+          (e.toDart[0]! as JSString).toDart.substring(prefix.length):
+              e.toDart[1].isA<JSUint8Array>() ? (e.toDart[1]! as JSUint8Array).toDart : e.toDart[1].dartify(),
+    };
 
 extension type LanInfo._(JSObject _) implements JSObject {
   external String get name;
