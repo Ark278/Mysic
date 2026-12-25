@@ -2,10 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../models/file_metadata.dart';
 import '../player/playback_service.dart';
 import '../player/playback_state.dart';
-import '../services/file_transfer_service.dart';
+import '../player/playlist_service.dart';
 import '../sync/offset_store.dart';
 import '../theme.dart';
 import 'names.dart';
@@ -27,7 +26,7 @@ class PlayerPanel extends StatefulWidget {
   const PlayerPanel({
     super.key,
     required this.playback,
-    this.files,
+    this.playlist,
     this.loadOffsetStore,
     this.tickInterval = const Duration(milliseconds: 200),
   });
@@ -35,8 +34,8 @@ class PlayerPanel extends StatefulWidget {
   /// The room's synchronized player.
   final PlaybackService playback;
 
-  /// Source of the "Play shared file" track (latest shared/received file).
-  final FileTransferService? files;
+  /// The room's playlist, for the previous and next buttons.
+  final PlaylistService? playlist;
 
   /// Loads the device's offset store when [playback] has none attached yet.
   final Future<OffsetStore> Function()? loadOffsetStore;
@@ -64,7 +63,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
   void didUpdateWidget(PlayerPanel old) {
     super.didUpdateWidget(old);
     if (!identical(old.playback, widget.playback) ||
-        !identical(old.files, widget.files)) {
+        !identical(old.playlist, widget.playlist)) {
       _unsubscribe(old);
       _subscribe(widget);
       _dragValue = null;
@@ -81,13 +80,13 @@ class _PlayerPanelState extends State<PlayerPanel> {
 
   void _subscribe(PlayerPanel w) {
     w.playback.addListener(_onChanged);
-    w.files?.addListener(_onChanged);
+    w.playlist?.addListener(_onChanged);
     _syncTicker();
   }
 
   void _unsubscribe(PlayerPanel w) {
     w.playback.removeListener(_onChanged);
-    w.files?.removeListener(_onChanged);
+    w.playlist?.removeListener(_onChanged);
   }
 
   Future<void> _initStore() async {
@@ -118,12 +117,6 @@ class _PlayerPanelState extends State<PlayerPanel> {
       _ticker?.cancel();
       _ticker = null;
     }
-  }
-
-  void _playShared(FileMetadata file) {
-    final p = widget.playback;
-    p.load(file.sha256Hash, fileName: file.fileName);
-    p.play(0);
   }
 
   void _showSyncDetails() {
@@ -188,29 +181,36 @@ class _PlayerPanelState extends State<PlayerPanel> {
 
   List<Widget> _buildIdle(StageColors stage, TextTheme text) {
     final canControl = widget.playback.canControl;
-    final available = widget.files?.lastAvailableMetadata;
-    final canStart = canControl && available != null;
+    final playlist = widget.playlist;
+    final first =
+        playlist == null || playlist.items.isEmpty ? null : playlist.items.first;
+    final canStart = canControl && first != null;
+    final here = first != null && playlist!.isOnThisPhone(first);
     return [
       Text(
         !canControl
             ? 'The host picks the music.'
             : canStart
-                ? 'Ready to play for the room.'
+                ? here
+                    ? 'Ready to play for the room.'
+                    : 'Getting the first song.'
                 : 'Share an MP3 to start the music.',
         style: text.bodyMedium?.copyWith(color: stage.muted),
       ),
       if (canStart) ...[
         const SizedBox(height: 20),
         FilledButton.icon(
-          key: const Key('player_play_shared'),
-          onPressed: () => _playShared(available),
+          key: const Key('player_play_first'),
+          onPressed: here ? () => playlist.play(first.sha256Hash) : null,
           style: FilledButton.styleFrom(
             backgroundColor: stage.control,
             foregroundColor: stage.onControl,
+            disabledBackgroundColor: stage.track,
+            disabledForegroundColor: stage.muted,
           ),
           icon: const Icon(Icons.play_arrow_rounded),
           label: Text(
-            'Play ${songTitle(available.fileName)}',
+            'Play ${songTitle(first.fileName)}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
@@ -229,13 +229,11 @@ class _PlayerPanelState extends State<PlayerPanel> {
     final sliderValue = (_dragValue ?? position.toDouble())
         .clamp(0.0, duration > 0 ? duration.toDouble() : 0.0);
     final canSeek = canControl && duration > 0;
-    final available = widget.files?.lastAvailableMetadata;
-    final canSwitch = canControl &&
-        available != null &&
-        available.sha256Hash != state.trackHash;
-    // The room stays in "playing" when a song runs out, and the last reported
-    // position can be a little short of the duration.
-    final atEnd = duration > 0 && position >= duration - 300;
+    final playlist = widget.playlist;
+    // The last reported position can be a little short of the duration. When a
+    // song follows, it starts by itself, so this one is not shown as finished.
+    final continues = state.isPlaying && (playlist?.hasNext ?? false);
+    final atEnd = duration > 0 && position >= duration - 300 && !continues;
     final timeStyle = text.bodySmall?.copyWith(
       color: stage.muted,
       fontFeatures: const [FontFeature.tabularFigures()],
@@ -288,31 +286,57 @@ class _PlayerPanelState extends State<PlayerPanel> {
       ),
       const SizedBox(height: 8),
       if (canControl)
-        Center(
-          child: IconButton(
-            key: const Key('player_play_pause'),
-            tooltip: atEnd
-                ? 'Play again'
-                : state.isPlaying
-                    ? 'Pause'
-                    : 'Play',
-            onPressed: atEnd
-                ? () => p.play(0)
-                : state.isPlaying
-                    ? p.pause
-                    : () => p.play(),
-            style: IconButton.styleFrom(
-              backgroundColor: stage.control,
-              foregroundColor: stage.onControl,
-              fixedSize: const Size.square(68),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (playlist != null) ...[
+              IconButton(
+                key: const Key('player_previous'),
+                tooltip: 'Previous song',
+                onPressed: playlist.previous,
+                color: stage.foreground,
+                iconSize: 34,
+                icon: const Icon(Icons.skip_previous_rounded),
+              ),
+              const SizedBox(width: 16),
+            ],
+            IconButton(
+              key: const Key('player_play_pause'),
+              tooltip: atEnd
+                  ? 'Play again'
+                  : state.isPlaying
+                      ? 'Pause'
+                      : 'Play',
+              onPressed: atEnd
+                  ? () => p.play(0)
+                  : state.isPlaying
+                      ? p.pause
+                      : () => p.play(),
+              style: IconButton.styleFrom(
+                backgroundColor: stage.control,
+                foregroundColor: stage.onControl,
+                fixedSize: const Size.square(68),
+              ),
+              iconSize: 38,
+              icon: Icon(atEnd
+                  ? Icons.replay_rounded
+                  : state.isPlaying
+                      ? Icons.pause_rounded
+                      : Icons.play_arrow_rounded),
             ),
-            iconSize: 38,
-            icon: Icon(atEnd
-                ? Icons.replay_rounded
-                : state.isPlaying
-                    ? Icons.pause_rounded
-                    : Icons.play_arrow_rounded),
-          ),
+            if (playlist != null) ...[
+              const SizedBox(width: 16),
+              IconButton(
+                key: const Key('player_next'),
+                tooltip: 'Next song',
+                onPressed: playlist.hasNext ? playlist.next : null,
+                color: stage.foreground,
+                disabledColor: stage.track,
+                iconSize: 34,
+                icon: const Icon(Icons.skip_next_rounded),
+              ),
+            ],
+          ],
         )
       else
         Text(
@@ -321,19 +345,6 @@ class _PlayerPanelState extends State<PlayerPanel> {
           textAlign: TextAlign.center,
           style: text.bodyMedium?.copyWith(color: stage.muted),
         ),
-      if (canSwitch) ...[
-        const SizedBox(height: 8),
-        TextButton(
-          key: const Key('player_play_shared'),
-          onPressed: () => _playShared(available),
-          style: TextButton.styleFrom(foregroundColor: stage.foreground),
-          child: Text(
-            'Switch to ${songTitle(available.fileName)}',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-      ],
     ];
   }
 

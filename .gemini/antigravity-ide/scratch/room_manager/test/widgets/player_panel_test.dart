@@ -1,10 +1,7 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:room_manager/player/playback_service.dart';
 import 'package:room_manager/player/playback_state.dart';
-import 'package:room_manager/services/file_transfer_service.dart';
 import 'package:room_manager/sync/offset_store.dart';
 import 'package:room_manager/widgets/player_panel.dart';
 
@@ -228,38 +225,5 @@ void main() {
     p.dispose();
     await tester.pumpWidget(const SizedBox());
     expect(p.disposed, isTrue);
-  });
-
-  testWidgets('host: "Play shared file" loads and plays the last shared file',
-      (tester) async {
-    final files = FileTransferService();
-    final dir = Directory.systemTemp.createTempSync('player_panel_');
-    addTearDown(() => dir.deleteSync(recursive: true));
-    final meta = await tester.runAsync(() async {
-      final f = await File('${dir.path}/track.mp3').writeAsBytes([1, 2, 3]);
-      final m = await files.shareFile(
-          file: f, senderUserId: 'u1', senderName: 'Host');
-      await files.stopSharing();
-      return m;
-    });
-    expect(files.lastAvailableMetadata, meta);
-
-    final host = FakePlayback(store: _memStore());
-    await tester.pumpWidget(_host(PlayerPanel(playback: host, files: files)));
-    await tester.tap(find.byKey(const Key('player_play_shared')));
-    expect(host.calls, ['load ${meta!.sha256Hash} track.mp3', 'play 0']);
-
-    // Offered as a switch while something else is loaded, and not at all once
-    // it is the loaded track.
-    host.state = _loaded;
-    await tester.pump();
-    expect(find.text('Switch to track'), findsOneWidget);
-    host.state = _loaded.copyWith(trackHash: meta.sha256Hash);
-    await tester.pump();
-    expect(find.byKey(const Key('player_play_shared')), findsNothing);
-
-    final guest = FakePlayback(canControl: false, store: _memStore());
-    await tester.pumpWidget(_host(PlayerPanel(playback: guest, files: files)));
-    expect(find.byKey(const Key('player_play_shared')), findsNothing);
   });
 }

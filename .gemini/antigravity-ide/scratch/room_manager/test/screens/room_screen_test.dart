@@ -291,7 +291,7 @@ void main() {
     await cleanUp(tester);
   });
 
-  testWidgets('files: downloads and shares are listed with names, not ids',
+  testWidgets('a shared song is in the playlist; who has it is listed by name',
       (tester) async {
     // flutter_test blocks HttpClient; the guest downloads for real here.
     final overrides = HttpOverrides.current;
@@ -312,14 +312,20 @@ void main() {
     final guestId = guest.roomManager!.userId;
     await openRoom(tester, host);
     await pumpUntil(
-        tester, () => find.text('Sent to 1 phone').evaluate().isNotEmpty,
-        reason: 'host lists the share');
-    expect(find.text('song.mp3'), findsOneWidget);
+        tester,
+        () => host.fileTransferService.downloadManager.allTransferResults
+            .isNotEmpty,
+        reason: 'the guest has the song');
+    expect(find.text('Playlist'), findsOneWidget);
+    expect(find.text('song'), findsOneWidget);
     expect(find.text('Play song'), findsOneWidget);
+    expect(guest.playlist!.items, host.playlist!.items);
 
-    await tester.ensureVisible(find.byTooltip('Show who has it'));
+    await tester.ensureVisible(find.byTooltip('Options for song'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Show who has it'));
+    await tester.tap(find.byTooltip('Options for song'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Who has it'));
     await tester.pumpAndSettle();
     // Once as a member, once as a receiver.
     expect(find.text('Guest 1'), findsNWidgets(2));

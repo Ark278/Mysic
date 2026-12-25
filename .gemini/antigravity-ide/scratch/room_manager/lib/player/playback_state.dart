@@ -15,6 +15,9 @@ abstract final class PlayerMessages {
   static const seek = 'PLAYER_SEEK';
   static const state = 'PLAYER_STATE';
 
+  /// The whole playlist, sent by the host (see PlaylistService).
+  static const playlist = 'PLAYLIST_STATE';
+
   /// Commands only the room's controller (host user) may send.
   static const controlTypes = {load, play, pause, seek};
 }
