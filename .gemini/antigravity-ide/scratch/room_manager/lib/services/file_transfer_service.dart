@@ -300,6 +300,34 @@ class FileTransferService extends ChangeNotifier {
     return metadata;
   }
 
+  /// Offers this device's copy of [original]'s file as a new transfer, without
+  /// announcing it. Returns null when the file is not on this device.
+  Future<FileMetadata?> reshare(
+    FileMetadata original, {
+    required String senderUserId,
+    required String senderName,
+    String? senderIp,
+  }) async {
+    final path = await localPathFor(original.sha256Hash);
+    if (path == null) return null;
+    final server = await _ensureServer();
+    final metadata = FileMetadata(
+      fileId: _randomHex(16),
+      fileName: original.fileName,
+      fileSize: original.fileSize,
+      sha256Hash: original.sha256Hash,
+      transferPort: server.port,
+      senderUserId: senderUserId,
+      senderName: senderName,
+      senderIp: senderIp,
+      authToken: _randomHex(32),
+    );
+    _shares[metadata.transferId] = _Share(File(path), metadata);
+    _myTransferIds.add(metadata.transferId);
+    _notify();
+    return metadata;
+  }
+
   void _handleRequest(HttpRequest request) {
     final response = request.response;
     final segments = request.uri.pathSegments.where((s) => s.isNotEmpty);
@@ -384,6 +412,26 @@ class FileTransferService extends ChangeNotifier {
     _received[metadata.transferId] = metadata;
     _pendingMetadata = metadata;
     _notify();
+  }
+
+  /// Whether a file with this content is known to be on this device.
+  bool hasFile(String sha256Hash) => _pathByHash.containsKey(sha256Hash);
+
+  /// Downloads [metadata]'s file unless this device already has it. For files
+  /// that were announced before this device joined the room.
+  Future<void> fetch(FileMetadata metadata) async {
+    if (await localPathFor(metadata.sha256Hash) != null || _disposed) return;
+    // A download of the same content from someone who has since left would
+    // only time out.
+    for (final d in _downloads.values.toList()) {
+      if (d.metadata.sha256Hash == metadata.sha256Hash &&
+          d.metadata.transferId != metadata.transferId) {
+        await cancelDownload(d.metadata.transferId);
+      }
+    }
+    _received[metadata.transferId] = metadata;
+    await startDownload(
+        host: metadata.senderIp ?? '127.0.0.1', metadata: metadata);
   }
 
   void clearPendingMetadata() {

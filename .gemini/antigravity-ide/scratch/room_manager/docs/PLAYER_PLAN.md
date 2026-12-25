@@ -80,6 +80,7 @@ Position while playing = `serverNow − anchorServerMs`.
 | `PLAYER_PAUSE` | controller → hub | — |
 | `PLAYER_SEEK` | controller → hub | `positionMs` |
 | `PLAYER_STATE` | hub → all | full state above (on every change and on join) |
+| `PLAYLIST_STATE` | host → all | `items`: every song's FILE_METADATA payload, in order (on every change, join and leave) |
 
 Controller = the room's host user (`isHost`). The hub validates the sender.
 On `PLAYER_PLAY` the hub waits for all ready members (max 3 s), then sets
@@ -100,6 +101,16 @@ Every 1 s: `err = position − (serverNow − anchor − userOffsetMs)`, smoothe
 ### 2.6 ±10 ms buttons
 
 `OffsetStore` (persisted with shared_preferences, per output route) and `OffsetControls` widget: −10 ms, label, +10 ms, reset. A change applies live through the drift controller. Local only.
+
+### 2.7 Playlist
+
+`PlaylistService` runs on every device; the host's copy is the only one that is edited.
+
+- Every FILE_METADATA the host sees (its own shares included) is added at the end. A song is identified by its sha256 and is in the list at most once.
+- After every change the host sends the whole list, so there is nothing to merge and copies cannot drift apart. The current song is `PLAYER_STATE.trackHash`.
+- Only the host can play, skip, reorder and remove.
+- When `anchorServerMs + durationMs` has passed (plus 400 ms for phones with a positive offset), the hub loads the next song and plays it like a normal PLAY. After the last one the room is paused at the end.
+- The list carries each song's download address. A device that joins late downloads what it is missing, the current song first. If the sharer has left, the host offers its own copy.
 
 ## 3. Work breakdown
 

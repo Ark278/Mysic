@@ -26,48 +26,52 @@ class OffsetControls extends StatelessWidget {
       listenable: store,
       builder: (context, _) {
         final ms = store.offsetMs;
-        return Row(
-          children: [
-            OutlinedButton(
-              key: const Key('offset_minus'),
-              style: stepStyle,
-              onPressed: ms <= -OffsetStore.maxMs ? null : store.decrement,
-              child: const Text('−10 ms'),
-            ),
-            // Same width as the reset button, so the offset stays centered.
-            const SizedBox(width: 40),
-            Expanded(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  formatOffset(ms),
-                  key: const Key('offset_label'),
-                  style: theme.textTheme.titleLarge?.copyWith(
-                    fontFeatures: const [FontFeature.tabularFigures()],
+        // The row cannot wrap; larger text would push it off a small phone.
+        return MediaQuery.withClampedTextScaling(
+          maxScaleFactor: 1.3,
+          child: Row(
+            children: [
+              OutlinedButton(
+                key: const Key('offset_minus'),
+                style: stepStyle,
+                onPressed: ms <= -OffsetStore.maxMs ? null : store.decrement,
+                child: const Text('−10 ms'),
+              ),
+              // Same width as the reset button, so the offset stays centered.
+              const SizedBox(width: 40),
+              Expanded(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    formatOffset(ms),
+                    key: const Key('offset_label'),
+                    style: theme.textTheme.titleLarge?.copyWith(
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
                 ),
               ),
-            ),
-            Opacity(
-              opacity: ms == 0 ? 0 : 1,
-              child: SizedBox(
-                width: 40,
-                child: IconButton(
-                  key: const Key('offset_reset'),
-                  tooltip: 'Reset offset',
-                  padding: EdgeInsets.zero,
-                  icon: const Icon(Icons.restart_alt_rounded, size: 20),
-                  onPressed: ms == 0 ? null : store.reset,
+              Opacity(
+                opacity: ms == 0 ? 0 : 1,
+                child: SizedBox(
+                  width: 40,
+                  child: IconButton(
+                    key: const Key('offset_reset'),
+                    tooltip: 'Reset offset',
+                    padding: EdgeInsets.zero,
+                    icon: const Icon(Icons.restart_alt_rounded, size: 20),
+                    onPressed: ms == 0 ? null : store.reset,
+                  ),
                 ),
               ),
-            ),
-            OutlinedButton(
-              key: const Key('offset_plus'),
-              style: stepStyle,
-              onPressed: ms >= OffsetStore.maxMs ? null : store.increment,
-              child: const Text('+10 ms'),
-            ),
-          ],
+              OutlinedButton(
+                key: const Key('offset_plus'),
+                style: stepStyle,
+                onPressed: ms >= OffsetStore.maxMs ? null : store.increment,
+                child: const Text('+10 ms'),
+              ),
+            ],
+          ),
         );
       },
     );

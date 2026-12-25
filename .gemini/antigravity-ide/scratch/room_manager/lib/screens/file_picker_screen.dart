@@ -5,8 +5,8 @@ import 'package:file_picker/file_picker.dart';
 
 import '../models/room_user.dart';
 import '../services/room_service.dart';
-import '../widgets/files_section.dart';
 import '../widgets/page_layout.dart';
+import '../widgets/receiver_list.dart';
 import '../widgets/room_state_provider.dart';
 
 class FilePickerScreen extends StatefulWidget {
@@ -202,7 +202,7 @@ class _FilePickerScreenState extends State<FilePickerScreen> {
     if (_totalReceivers == 0) {
       return Text(
         'You are the only one here, so nothing was sent yet. '
-        'The song is ready to play in the room.',
+        'The song is in the playlist, and phones that join later will get it.',
         style: theme.textTheme.bodyMedium
             ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
       );

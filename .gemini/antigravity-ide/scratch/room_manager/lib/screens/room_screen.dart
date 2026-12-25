@@ -3,10 +3,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/room_user.dart';
 import '../services/room_service.dart';
-import '../widgets/files_section.dart';
 import '../widgets/names.dart';
 import '../widgets/page_layout.dart';
 import '../widgets/player_panel.dart';
+import '../widgets/playlist_section.dart';
 import '../widgets/room_state_provider.dart';
 import 'file_picker_screen.dart';
 
@@ -148,6 +148,7 @@ class _RoomScreenState extends State<RoomScreen> {
     }
 
     final playback = _roomService.playbackService;
+    final playlist = _roomService.playlist;
     final users = _roomService.roomManager?.users ?? const <RoomUser>[];
     final myId = _roomService.roomManager?.userId;
 
@@ -155,30 +156,27 @@ class _RoomScreenState extends State<RoomScreen> {
         ? null
         : PlayerPanel(
             playback: playback,
-            files: _roomService.fileTransferService,
+            playlist: playlist,
             loadOffsetStore: _roomService.loadOffsetStore,
           );
     final details = [
+      if (playlist != null && playback != null)
+        PlaylistSection(
+          playlist: playlist,
+          playback: playback,
+          files: _roomService.fileTransferService,
+          users: users,
+          myId: myId,
+        ),
       _buildMembers(theme, users, myId),
-      FilesSection(
-        files: _roomService.fileTransferService,
-        users: users,
-        myId: myId,
-      ),
     ];
     // Sharing is the main step only until there is something to play.
-    final hasSong = _roomService.fileTransferService.lastAvailableMetadata != null;
-    final share = FilledButton.icon(
-      onPressed: _openFilePicker,
-      style: hasSong
-          ? FilledButton.styleFrom(
-              backgroundColor: theme.colorScheme.surfaceContainerHighest,
-              foregroundColor: theme.colorScheme.onSurface,
-            )
-          : null,
-      icon: const Icon(Icons.add_rounded),
-      label: const Text('Share an MP3 File'),
-    );
+    final share = playlist == null
+        ? _buildShare(theme, false)
+        : ListenableBuilder(
+            listenable: playlist,
+            builder: (_, _) => _buildShare(theme, playlist.items.isNotEmpty),
+          );
     final wide = MediaQuery.sizeOf(context).width >= 840;
 
     return Scaffold(
@@ -234,6 +232,20 @@ class _RoomScreenState extends State<RoomScreen> {
                 ...details,
               ],
             ),
+    );
+  }
+
+  Widget _buildShare(ThemeData theme, bool hasSong) {
+    return FilledButton.icon(
+      onPressed: _openFilePicker,
+      style: hasSong
+          ? FilledButton.styleFrom(
+              backgroundColor: theme.colorScheme.surfaceContainerHighest,
+              foregroundColor: theme.colorScheme.onSurface,
+            )
+          : null,
+      icon: const Icon(Icons.add_rounded),
+      label: const Text('Share an MP3 File'),
     );
   }
 

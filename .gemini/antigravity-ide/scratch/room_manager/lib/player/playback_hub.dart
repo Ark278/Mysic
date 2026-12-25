@@ -31,6 +31,7 @@ class PlaybackHub {
     this.readyTimeout = const Duration(seconds: 3),
     this.minLeadMs = 500,
     this.rttLeadFactor = 3,
+    this.endGraceMs = 400,
   }) : nowMs = nowMs ?? monotonicEpochClock() {
     _unhook = roomManager.addHostHook(_onClientMessage);
     roomManager.addListener(_onRoomChanged);
@@ -52,12 +53,21 @@ class PlaybackHub {
   /// Lead is at least this many times the worst RTT reported by members.
   final int rttLeadFactor;
 
+  /// How long after the last note a song counts as over, so that phones with
+  /// a positive sync offset (which play later) are not cut off.
+  final int endGraceMs;
+
+  /// Called when a song has played to its end. Return true after starting
+  /// another one; otherwise the room is left paused at the end.
+  bool Function()? onTrackEnded;
+
   PlaybackState _state = PlaybackState.idle;
   late final void Function() _unhook;
   Set<String> _knownMembers = {};
   final Map<String, int> _rttByUser = {};
   int? _pendingPlayPos;
   Timer? _pendingTimer;
+  Timer? _endTimer;
   bool _disposed = false;
 
   /// Current room playback state.
@@ -71,6 +81,9 @@ class PlaybackHub {
 
   /// Whether a PLAY is waiting for members to become ready.
   bool get hasPendingPlay => _pendingPlayPos != null;
+
+  /// Whether the room is playing or about to.
+  bool get wantsPlaying => _state.isPlaying || hasPendingPlay;
 
   Set<String> _members() => roomManager.users.map((u) => u.id).toSet();
 
@@ -99,6 +112,14 @@ class PlaybackHub {
       status: PlaybackStatus.preparing,
       ready: {for (final m in _members()) m: false},
     ));
+    return true;
+  }
+
+  /// Takes the current track off: nothing is loaded any more.
+  bool unload(String from) {
+    if (!_allowed(from, PlayerMessages.load)) return false;
+    _cancelPending();
+    _setState(PlaybackState.idle);
     return true;
   }
 
@@ -213,7 +234,30 @@ class PlaybackHub {
     if (_disposed) return;
     if (next == _state) return;
     _state = next;
+    _scheduleEnd();
     _broadcast();
+  }
+
+  /// Arms [_endTimer] for the end of the playing song, once its duration is
+  /// known.
+  void _scheduleEnd() {
+    _endTimer?.cancel();
+    _endTimer = null;
+    final anchor = _state.anchorServerMs;
+    final duration = _state.durationMs;
+    if (!_state.isPlaying || anchor == null || duration == null) return;
+    if (duration <= 0) return;
+    final wait = anchor + duration + endGraceMs - nowMs();
+    _endTimer = Timer(Duration(milliseconds: math.max(0, wait)), () {
+      _endTimer = null;
+      if (_disposed) return;
+      if (onTrackEnded?.call() ?? false) return;
+      _setState(_state.copyWith(
+        status: PlaybackStatus.paused,
+        pausedAtMs: duration,
+        clearAnchor: true,
+      ));
+    });
   }
 
   void _broadcast() {
@@ -294,7 +338,8 @@ class PlaybackHub {
         if (pos is num) seek(sender, pos.toInt());
         return true;
       case PlayerMessages.state:
-        return true; // only the hub broadcasts state; drop forgeries
+      case PlayerMessages.playlist:
+        return true; // only the host broadcasts state; drop forgeries
       case PlayerMessages.clockPong:
         return true;
       default:
@@ -307,6 +352,7 @@ class PlaybackHub {
     if (_disposed) return;
     _disposed = true;
     _cancelPending();
+    _endTimer?.cancel();
     _unhook();
     roomManager.removeListener(_onRoomChanged);
   }

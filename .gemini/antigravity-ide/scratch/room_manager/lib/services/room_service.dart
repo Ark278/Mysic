@@ -6,6 +6,7 @@ import '../models/file_metadata.dart';
 import '../models/room.dart';
 import '../player/playback_hub.dart';
 import '../player/playback_service.dart';
+import '../player/playlist_service.dart';
 import '../player/sync_player.dart';
 import '../sync/offset_store.dart';
 import 'file_transfer_service.dart';
@@ -38,9 +39,13 @@ class RoomService extends ChangeNotifier {
   Future<OffsetStore>? _offsetStoreLoading;
   PlaybackHub? _playbackHub;
   PlaybackService? _playbackService;
+  PlaylistService? _playlist;
 
   /// The synchronized player for the current room (null when not in one).
   PlaybackService? get playbackService => _playbackService;
+
+  /// The room's shared playlist (null when not in a room).
+  PlaylistService? get playlist => _playlist;
 
   /// The host's playback authority (null unless hosting).
   PlaybackHub? get playbackHub => _playbackHub;
@@ -210,6 +215,12 @@ class RoomService extends ChangeNotifier {
     );
     _playbackHub = hub;
     _playbackService = playback;
+    _playlist = PlaylistService(
+      roomManager: rm,
+      files: fileTransferService,
+      playback: playback,
+      hub: hub,
+    );
     if (_offsetStore == null) {
       loadOffsetStore().then((store) {
         if (identical(_playbackService, playback)) {
@@ -220,6 +231,8 @@ class RoomService extends ChangeNotifier {
   }
 
   void _disposePlayback() {
+    _playlist?.dispose();
+    _playlist = null;
     _playbackService?.dispose();
     _playbackHub?.dispose();
     _playbackService = null;
@@ -246,16 +259,20 @@ class RoomService extends ChangeNotifier {
     _wire(userId, host: false);
   }
 
+  /// Shares [file] with the room, which adds it to the playlist.
   Future<FileMetadata> shareFile(File file) async {
     final rm = _roomManager;
     if (rm == null) throw Exception('Not connected to any room');
     final senderIp = rm.isHost ? rm.hostAddress : null;
-    return fileTransferService.shareFile(
+    final metadata = await fileTransferService.shareFile(
       file: file,
       senderUserId: rm.userId,
       senderName: rm.userName,
       senderIp: senderIp,
     );
+    // The host adds what others share when their announcement arrives.
+    if (rm.isHost && identical(rm, _roomManager)) _playlist?.add(metadata);
+    return metadata;
   }
 
   /// Detaches and disposes the current RoomManager (closing its sockets).
