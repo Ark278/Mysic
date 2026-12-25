@@ -1,14 +1,15 @@
 import 'package:flutter/material.dart';
-import 'services/room_service.dart';
-import 'widgets/room_state_provider.dart';
 import 'screens/home_screen.dart';
+import 'services/room_service.dart';
+import 'theme.dart';
+import 'widgets/room_state_provider.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  
+
   // Initialize our state management service
   final roomService = RoomService();
-  
+
   runApp(
     RoomStateProvider(
       service: roomService,
@@ -22,60 +23,12 @@ class RoomManagerApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Elegant Material 3 color seeds
-    const seedColor = Colors.indigo;
-
     return MaterialApp(
-      title: 'Room Manager',
+      title: 'Mysic',
       debugShowCheckedModeBanner: false,
-      
-      // Light Mode Material 3 Theme Configuration
       themeMode: ThemeMode.system,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: seedColor,
-          brightness: Brightness.light,
-        ),
-        cardTheme: CardThemeData(
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-        ),
-        appBarTheme: const AppBarTheme(
-          centerTitle: true,
-          titleTextStyle: TextStyle(
-            fontSize: 20,
-            fontWeight: FontWeight.bold,
-            color: Colors.black87,
-          ),
-        ),
-      ),
-      
-      // Dark Mode Material 3 Theme Configuration
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: seedColor,
-          brightness: Brightness.dark,
-        ),
-        cardTheme: CardThemeData(
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-        ),
-        appBarTheme: const AppBarTheme(
-          centerTitle: true,
-          titleTextStyle: TextStyle(
-            fontSize: 20,
-            fontWeight: FontWeight.bold,
-            color: Colors.white,
-          ),
-        ),
-      ),
-      
+      theme: buildAppTheme(Brightness.light),
+      darkTheme: buildAppTheme(Brightness.dark),
       home: const HomeScreen(),
     );
   }

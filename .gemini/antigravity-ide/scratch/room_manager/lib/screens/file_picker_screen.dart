@@ -3,7 +3,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 
+import '../models/room_user.dart';
 import '../services/room_service.dart';
+import '../widgets/files_section.dart';
+import '../widgets/page_layout.dart';
 import '../widgets/room_state_provider.dart';
 
 class FilePickerScreen extends StatefulWidget {
@@ -21,10 +24,6 @@ class _FilePickerScreenState extends State<FilePickerScreen> {
   String? _transferFileId;
   bool _listening = false;
   int _totalReceivers = 0;
-  bool _expanded = false;
-
-  bool get _isTransferring =>
-      _sending && _transferFileId != null && !_isTransferComplete;
 
   bool get _isTransferComplete {
     if (_transferFileId == null) return false;
@@ -66,6 +65,9 @@ class _FilePickerScreenState extends State<FilePickerScreen> {
       if (result != null && result.files.single.path != null) {
         setState(() {
           _selectedFile = File(result.files.single.path!);
+          // A new file starts over; the last one is listed in the room.
+          _sending = false;
+          _transferFileId = null;
         });
       }
     } finally {
@@ -76,7 +78,10 @@ class _FilePickerScreenState extends State<FilePickerScreen> {
   Future<void> _confirmTransfer() async {
     if (_selectedFile == null) return;
 
-    setState(() => _sending = true);
+    setState(() {
+      _sending = true;
+      _transferFileId = null;
+    });
 
     try {
       final users = _roomService.roomManager?.users ?? [];
@@ -96,296 +101,130 @@ class _FilePickerScreenState extends State<FilePickerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final ft = _roomService.fileTransferService;
+    final downloads = _roomService.fileTransferService.downloadManager;
+    final file = _selectedFile;
+    final fileId = _transferFileId;
+    final done = _sending && _isTransferComplete;
+    final failed = fileId == null ? 0 : downloads.failedTransfers(fileId);
+
+    final Widget action;
+    if (done && failed == 0) {
+      action = FilledButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Done'),
+      );
+    } else {
+      action = FilledButton(
+        onPressed: (file == null || _picking || (_sending && !done))
+            ? null
+            : _confirmTransfer,
+        child: Text(done
+            ? 'Send Again'
+            : _sending
+                ? 'Sending\u2026'
+                : 'Send to Room'),
+      );
+    }
 
     return Scaffold(
       appBar: AppBar(title: const Text('Share an MP3 File')),
-      body: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Members count + reload
-            Row(
-              children: [
-                Icon(Icons.people_alt_rounded,
-                    size: 16, color: theme.colorScheme.primary),
-                const SizedBox(width: 6),
-                Text(
-                  '${_roomService.roomManager?.users.length ?? 0} members',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const Spacer(),
-                IconButton(
-                  icon: const Icon(Icons.refresh_rounded, size: 18),
-                  tooltip: 'Refresh members',
-                  onPressed: () {
-                    _roomService.roomManager?.refreshState();
-                    setState(() {});
-                  },
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 24, minHeight: 24, maxWidth: 32, maxHeight: 32,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Card(
-              child: InkWell(
-                onTap: (_picking || _sending) ? null : _pickFile,
-                borderRadius: BorderRadius.circular(20),
-                child: Container(
-                  padding: const EdgeInsets.all(24),
-                  child: _picking
-                      ? const SizedBox(
-                          height: 80,
-                          child: Center(child: CircularProgressIndicator()),
-                        )
-                      : _selectedFile == null
-                      ? Column(
-                          children: [
-                            Icon(Icons.audiotrack_rounded,
-                                size: 48, color: theme.colorScheme.primary),
-                            const SizedBox(height: 12),
-                            Text('Tap to choose an MP3 file',
-                                style: theme.textTheme.bodyLarge),
-                          ],
-                        )
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Icon(Icons.audiotrack_rounded,
-                                    color: theme.colorScheme.primary),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Text(
-                                    _selectedFile!.uri.pathSegments.last,
-                                    style: theme.textTheme.titleMedium,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              _formatSize(_selectedFile!.lengthSync()),
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            TextButton.icon(
-                              onPressed: _picking ? null : _pickFile,
-                              icon: const Icon(Icons.folder_open_rounded, size: 18),
-                              label: const Text('Choose a different file'),
-                            ),
-                          ],
-                        ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            if (_sending && _transferFileId == null)
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16),
-                child: LinearProgressIndicator(),
-              ),
-            if (_sending && _transferFileId != null) ...[
-              _buildAggregateProgress(theme, ft),
-              const SizedBox(height: 12),
-              _buildTransferDock(theme, ft),
+      body: PageLayout(
+        action: action,
+        children: [
+          if (file == null) _buildChooser() else _buildSelected(file),
+          if (_sending) ...[const SizedBox(height: 28), _buildProgress()],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChooser() {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(28),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: _picking ? null : _pickFile,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 56),
+          child: Column(
+            children: [
+              if (_picking)
+                const SizedBox.square(
+                    dimension: 40, child: CircularProgressIndicator())
+              else
+                Icon(Icons.library_music_rounded,
+                    size: 40, color: theme.colorScheme.primary),
               const SizedBox(height: 16),
+              Text('Tap to choose an MP3 file',
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.titleMedium),
             ],
-            const Spacer(),
-            FilledButton.icon(
-              onPressed: (_selectedFile == null || _picking || _isTransferring)
-                  ? null
-                  : _confirmTransfer,
-              icon: const Icon(Icons.cloud_upload_rounded),
-              label: Text(_isTransferring
-                  ? 'Sending\u2026'
-                  : _sending && _transferFileId != null
-                      ? 'Send Another'
-                      : 'Send to Room'),
-              style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildAggregateProgress(ThemeData theme, ft) {
-    final fileId = _transferFileId!;
-    final completed = ft.downloadManager.successfulTransfers(fileId) +
-        ft.downloadManager.alreadyHasCount(fileId);
-    final total = _totalReceivers;
-    final progress = total > 0 ? completed / total : 0.0;
-
+  Widget _buildSelected(File file) {
+    final theme = Theme.of(context);
+    final busy = _picking || (_sending && !_isTransferComplete);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Icon(Icons.cloud_done_rounded,
-                size: 18, color: theme.colorScheme.primary),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text('Transferring to $completed / $total users',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant),
-                  overflow: TextOverflow.ellipsis),
-            ),
-          ],
+        Text(
+          file.uri.pathSegments.last,
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.headlineSmall,
         ),
-        const SizedBox(height: 8),
-        LinearProgressIndicator(value: progress),
+        const SizedBox(height: 4),
+        Text(
+          _formatSize(file.lengthSync()),
+          style: theme.textTheme.bodyMedium
+              ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+        ),
+        const SizedBox(height: 12),
+        OutlinedButton(
+          onPressed: busy ? null : _pickFile,
+          child: const Text('Choose a different file'),
+        ),
       ],
     );
   }
 
-  Widget _buildTransferDock(ThemeData theme, ft) {
-    final fileId = _transferFileId!;
-    final results = ft.downloadManager.getTransferResults(fileId);
-    final successful = ft.downloadManager.successfulTransfers(fileId);
-    final alreadyHas = ft.downloadManager.alreadyHasCount(fileId);
-    final failed = ft.downloadManager.failedTransfers(fileId);
-    final total = results.length;
+  Widget _buildProgress() {
+    final fileId = _transferFileId;
+    if (fileId == null) return const LinearProgressIndicator();
 
-    return Card(
-      color: theme.colorScheme.primaryContainer.withValues(alpha: 0.3),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
-            child: Row(
-              children: [
-                Icon(Icons.cloud_done_rounded,
-                    size: 18, color: theme.colorScheme.primary),
-                const SizedBox(width: 6),
-                Text('Sent Files',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.bold)),
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.secondaryContainer,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text('$total',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: theme.colorScheme.onSecondaryContainer,
-                      )),
-                ),
-                const Spacer(),
-                if (successful > 0)
-                  _countChip(Icons.check_circle, theme.colorScheme.primary, '$successful'),
-                if (alreadyHas > 0)
-                  _countChip(Icons.folder_copy_outlined, theme.colorScheme.tertiary, '$alreadyHas'),
-                if (failed > 0)
-                  _countChip(Icons.error, theme.colorScheme.error, '$failed'),
-                const SizedBox(width: 4),
-                IconButton(
-                  icon: Icon(_expanded
-                      ? Icons.expand_less
-                      : Icons.expand_more),
-                  onPressed: () =>
-                      setState(() => _expanded = !_expanded),
-                  visualDensity: VisualDensity.compact,
-                ),
-              ],
-            ),
-          ),
-          if (_expanded && results.isNotEmpty)
-            ConstrainedBox(
-              constraints: BoxConstraints(
-                maxHeight: MediaQuery.of(context).size.height * 0.5,
-              ),
-              child: Scrollbar(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                  itemCount: results.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (context, index) {
-                    final r = results[index];
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: Row(
-                        children: [
-                          Icon(
-                            r.alreadyHas
-                                ? Icons.folder_copy_outlined
-                                : r.success
-                                    ? Icons.check_circle
-                                    : Icons.error,
-                            size: 18,
-                            color: r.alreadyHas
-                                ? theme.colorScheme.tertiary
-                                : r.success
-                                    ? theme.colorScheme.primary
-                                    : theme.colorScheme.error,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(r.receiverName,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyMedium),
-                          ),
-                          Text(
-                            r.alreadyHas
-                                ? 'already had'
-                                : r.success
-                                    ? 'sent'
-                                    : r.error ?? 'failed',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: r.alreadyHas
-                                  ? theme.colorScheme.tertiary
-                                  : r.success
-                                      ? theme.colorScheme.primary
-                                      : theme.colorScheme.error,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
+    final theme = Theme.of(context);
+    if (_totalReceivers == 0) {
+      return Text(
+        'You are the only one here, so nothing was sent yet. '
+        'The song is ready to play in the room.',
+        style: theme.textTheme.bodyMedium
+            ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+      );
+    }
 
-  Widget _countChip(IconData icon, Color color, String label) {
-    return Padding(
-      padding: const EdgeInsets.only(right: 4),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 14, color: color),
-          const SizedBox(width: 2),
-          Text(label,
-              style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.w600)),
-        ],
-      ),
+    final downloads = _roomService.fileTransferService.downloadManager;
+    final received =
+        downloads.successfulTransfers(fileId) + downloads.alreadyHasCount(fileId);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('Sent to $received / $_totalReceivers users',
+            style: theme.textTheme.titleMedium),
+        const SizedBox(height: 12),
+        LinearProgressIndicator(value: received / _totalReceivers),
+        const SizedBox(height: 8),
+        ReceiverList(
+          results: downloads.getTransferResults(fileId),
+          users: _roomService.roomManager?.users ?? const <RoomUser>[],
+          myId: _roomService.roomManager?.userId,
+        ),
+      ],
     );
   }
 

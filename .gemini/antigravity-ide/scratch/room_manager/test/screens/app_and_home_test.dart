@@ -31,7 +31,7 @@ void main() {
       await tester.pumpWidget(
           RoomStateProvider(service: service, child: const RoomManagerApp()));
       expect(find.byType(HomeScreen), findsOneWidget);
-      expect(find.text('Room Manager'), findsOneWidget);
+      expect(find.text('Mysic'), findsOneWidget);
       final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
       expect(app.debugShowCheckedModeBanner, isFalse);
       expect(app.themeMode, ThemeMode.system);
