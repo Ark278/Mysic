@@ -14,6 +14,7 @@ extension type VLan._(JSObject _) implements JSObject {
   external LanInfo get info;
   external bool? get showSemantics;
   external JSObject get saved;
+  external void appError(String message, String stack);
   external void save(String key, JSAny? value);
   external set onBack(JSFunction? f);
   external JSPromise<LanListener> listen(int port, String address, JSFunction onConnection);

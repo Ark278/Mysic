@@ -95,6 +95,11 @@
     info: null,
     showSemantics: !!window.VLAN_SEMANTICS, // set by test scripts
     ready: new Promise((r) => { welcomed = r; }),
+    /** An error the app did not catch: one red entry, with the nearest calls. */
+    appError(message, stack) {
+      const calls = stack.split('\n').filter((l) => l.trim() && !/wrapException|_wrapJs|_async|_Future|_Zone|Zone\./.test(l));
+      console.error([message, ...calls.slice(0, 5)].join('\n'));
+    },
     onNetwork: [],
     onBack: null,
     /** What this phone kept from before the app was restarted. */
@@ -190,6 +195,17 @@
 
   function pickFolder() {
     return sheet('Choose a folder on this phone', ['Download', 'Music', 'Documents'].map((n) => [n, '/storage/emulated/0/' + n, '/storage/emulated/0/' + n]));
+  }
+
+  // ---- touch --------------------------------------------------------------
+
+  // The mouse acts as a finger, so dragging scrolls as it does on a phone.
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+    window.addEventListener(type, (e) => {
+      if (e.pointerType !== 'mouse' || e.button > 0) return;
+      if (type === 'pointermove' && !e.buttons) return e.stopImmediatePropagation(); // a finger does not hover
+      Object.defineProperty(e, 'pointerType', { value: 'touch' });
+    }, true);
   }
 
   // ---- app log ------------------------------------------------------------

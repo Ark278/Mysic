@@ -207,7 +207,7 @@ ${[for (final p in used) '  $p.register();'].join('\n')}
   app.main();
   // Lets a test script find text and buttons, which Flutter otherwise only draws.
   if (vlan.showSemantics ?? false) SemanticsBinding.instance.ensureSemantics();
-}, (error, stack) => debugPrint('Unhandled exception: \$error\\n\$stack'));
+}, (error, stack) => vlan.appError('Unhandled exception: \$error', '\$stack'));
 ''';
 
 void prune(Directory web) {

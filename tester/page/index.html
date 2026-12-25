@@ -136,6 +136,9 @@ details[open]>summary::before{content:"–"}
     const id = 'p' + n;
     const p = { id, n, name: 'Phone ' + n, network: 'home', saved: new Map() };
     phones.set(id, p);
+    const inOrder = [...phones.values()].sort((a, b) => a.n - b.n);
+    phones.clear();
+    inOrder.forEach((q) => phones.set(q.id, q));
 
     p.root = el('article', 'phone');
     p.root.setAttribute('aria-label', p.name);
@@ -184,12 +187,13 @@ details[open]>summary::before{content:"–"}
     p.root.append(extra);
     if (n > 2) {
       const remove = el('button', '', 'Remove this phone');
-      remove.onclick = () => { hub.removeDevice(id); phones.delete(id); p.root.remove(); refresh(); };
+      remove.onclick = () => { feed(`${p.name} was removed`); hub.removeDevice(id); phones.delete(id); p.root.remove(); refresh(); };
       extra.append(remove);
     }
 
     hub.addDevice(id, { name: p.name, network: 'home', post: (m) => send(p, m.t === 'welcome' ? { ...m, saved: [...p.saved] } : m) });
-    $('phones').append(p.root);
+    const after = inOrder[inOrder.indexOf(p) + 1];
+    $('phones').insertBefore(p.root, after ? after.root : null);
     p.frame.src = 'phone/index.html';
     refresh();
   }

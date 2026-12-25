@@ -47,6 +47,7 @@ Know these limits before you trust a result:
 - `kIsWeb` is true. `Platform` and `defaultTargetPlatform` report Android.
 - Plugins with a web version of their own use it, and anything they store in the browser is
   shared by all the phones. Plugins without one fail when called.
+- The mouse acts as a finger: drag to scroll. Hover effects do not show.
 - Keep the page in view: browsers slow down timers in hidden tabs.
 
 Failures carry the error codes a phone gives. Some waits are shorter than in real life, so
