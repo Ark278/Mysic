@@ -1,0 +1,7 @@
+name: virtual_lan
+description: A dart:io that runs in the browser on the tester's simulated Wi-Fi.
+publish_to: none
+version: 1.0.0
+
+environment:
+  sdk: ^3.8.0

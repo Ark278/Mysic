@@ -1,0 +1,74 @@
+name: Phone tester
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phone-tester-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      pages: ${{ steps.pages.outputs.on }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.4
+          cache: true
+
+      - name: Test the simulated network
+        run: node --test tester/test/hub.test.js
+
+      - name: Build
+        run: dart tester/build.dart --app .gemini/antigravity-ide/scratch/room_manager --name Mysic
+
+      - name: Try it in a browser
+        run: |
+          npm install --no-save --prefix "$RUNNER_TEMP/pw" playwright@1.63.0
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+          dart tester/serve.dart tester/dist 8080 &
+          curl --silent --output /dev/null --retry 20 --retry-connrefused --retry-delay 1 http://localhost:8080/
+          PLAYWRIGHT="$RUNNER_TEMP/pw/node_modules/playwright" node tester/test/e2e.js http://localhost:8080/ "$RUNNER_TEMP"
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: tester/dist
+
+      - name: Is GitHub Pages on?
+        id: pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/pages" --silent 2>/dev/null; then
+            echo "on=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Built, not published. Turn on Settings > Pages > Source: GitHub Actions to get a link."
+          fi
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.build.outputs.pages == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
