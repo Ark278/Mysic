@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:room_manager/models/room.dart';
+import 'package:room_manager/screens/file_picker_screen.dart';
 import 'package:room_manager/screens/room_screen.dart';
 import 'package:room_manager/services/room_service.dart';
 import 'package:room_manager/widgets/player_panel.dart';
@@ -73,7 +74,7 @@ void main() {
   testWidgets('without a current room it says so and Back pops',
       (tester) async {
     await openRoom(tester, host);
-    expect(find.text('Room session expired or invalid.'), findsOneWidget);
+    expect(find.text('This room is closed'), findsOneWidget);
     await tester.tap(find.text('Back to Home'));
     await tester.pumpAndSettle();
     expect(find.text('launch'), findsOneWidget);
@@ -87,8 +88,8 @@ void main() {
     expect(find.text('Jazz'), findsOneWidget);
     expect(find.text(code), findsOneWidget);
     expect(find.text('Members'), findsOneWidget);
+    expect(find.text('You'), findsOneWidget);
     expect(find.text('Host'), findsOneWidget);
-    expect(find.text('HOST'), findsOneWidget);
     expect(find.byType(PlayerPanel), findsOneWidget);
     expect(find.text('Share an MP3 File'), findsOneWidget);
     await cleanUp(tester);
@@ -117,7 +118,7 @@ void main() {
     await cleanUp(tester);
   });
 
-  testWidgets('client view lists host and self, with HOST / YOU badges',
+  testWidgets('client view lists host and self, marking which one it is',
       (tester) async {
     await startHost(tester);
     final bob = await join(tester, 'Bob');
@@ -126,21 +127,19 @@ void main() {
         reason: 'client sees both');
     await tester.pump();
     expect(find.text('Host'), findsOneWidget);
-    expect(find.text('Bob'), findsOneWidget);
-    expect(find.text('HOST'), findsOneWidget);
-    expect(find.text('YOU'), findsOneWidget);
+    expect(find.text('Bob (you)'), findsOneWidget);
     expect(find.byType(PlayerPanel), findsOneWidget);
     // Clients never advertise.
     expect(bonsoir.broadcasts, isEmpty);
     await cleanUp(tester);
   });
 
-  testWidgets('info button shows the room code', (tester) async {
+  testWidgets('tapping the room code copies it', (tester) async {
     await startHost(tester);
     await openRoom(tester, host);
-    await tester.tap(find.byIcon(Icons.info_outline_rounded));
+    await tester.tap(find.text(code));
     await tester.pump();
-    expect(find.text('Room Status: Active | Code: $code'), findsOneWidget);
+    expect(find.text('Room code $code copied'), findsOneWidget);
     await tester.pump(const Duration(seconds: 5));
     await cleanUp(tester);
   });
@@ -267,8 +266,67 @@ void main() {
     expect(find.byType(RoomScreen), findsNothing);
     expect(find.text('launch'), findsOneWidget);
     expect(find.text('Host ended the room'), findsOneWidget);
-    expect(find.text('Room session expired or invalid.'), findsNothing);
+    expect(find.text('This room is closed'), findsNothing);
     await tester.pump(const Duration(seconds: 5));
+    await cleanUp(tester);
+  });
+
+  testWidgets('the room ending also closes a screen opened on top of it',
+      (tester) async {
+    await startHost(tester);
+    final bob = await join(tester, 'Bob');
+    await openRoom(tester, bob);
+    await tester.tap(find.text('Share an MP3 File'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FilePickerScreen), findsOneWidget);
+
+    await tester.runAsync(() async => host.leaveCurrentRoom());
+    await pumpUntil(tester, () => bob.lastEndReason != null,
+        reason: 'client notices the end');
+    await tester.pumpAndSettle();
+    expect(find.byType(FilePickerScreen), findsNothing);
+    expect(find.byType(RoomScreen), findsNothing);
+    expect(find.text('launch'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await cleanUp(tester);
+  });
+
+  testWidgets('files: downloads and shares are listed with names, not ids',
+      (tester) async {
+    // flutter_test blocks HttpClient; the guest downloads for real here.
+    final overrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = overrides);
+    await startHost(tester);
+    final guest = await join(tester, 'You');
+    await tester.runAsync(() async {
+      final dir = Directory.systemTemp.createTempSync('room_files_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      guest.fileTransferService.customStoragePath = '${dir.path}/guest';
+      while (host.roomManager!.users.length < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      final song = await File('${dir.path}/song.mp3').writeAsBytes([1, 2, 3]);
+      await host.shareFile(song);
+    });
+    final guestId = guest.roomManager!.userId;
+    await openRoom(tester, host);
+    await pumpUntil(
+        tester, () => find.text('Sent to 1 phone').evaluate().isNotEmpty,
+        reason: 'host lists the share');
+    expect(find.text('song.mp3'), findsOneWidget);
+    expect(find.text('Play song'), findsOneWidget);
+
+    await tester.ensureVisible(find.byTooltip('Show who has it'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Show who has it'));
+    await tester.pumpAndSettle();
+    // Once as a member, once as a receiver.
+    expect(find.text('Guest 1'), findsNWidgets(2));
+    expect(find.text('Received'), findsOneWidget);
+    expect(find.text(guestId), findsNothing);
+
+    await unmountApp(tester);
     await cleanUp(tester);
   });
 

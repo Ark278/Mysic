@@ -3,9 +3,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 
-import '../widgets/custom_button.dart';
-import '../widgets/room_state_provider.dart';
 import '../services/room_service.dart';
+import '../theme.dart';
+import '../widgets/in_step_art.dart';
+import '../widgets/room_state_provider.dart';
 import 'create_room_screen.dart';
 import 'join_room_screen.dart';
 
@@ -57,156 +58,75 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  void _open(Widget screen) {
+    Navigator.push(context, MaterialPageRoute<void>(builder: (_) => screen));
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final roomService = _roomService;
-    final storagePath = roomService.fileTransferService.customStoragePath;
+    final storagePath = _roomService.fileTransferService.customStoragePath;
 
     return Scaffold(
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              theme.colorScheme.primaryContainer.withValues(alpha: 0.4),
-              theme.colorScheme.surface,
-              theme.colorScheme.secondaryContainer.withValues(alpha: 0.2),
-            ],
-          ),
-        ),
-        child: SafeArea(
-          child: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 24.0),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 400),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    // Visual icon header
-                    Container(
-                      height: 120,
-                      width: 120,
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.primary.withValues(alpha: 0.1),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.meeting_room_rounded,
-                        size: 64,
-                        color: theme.colorScheme.primary,
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-
-                    // Title
-                    Text(
-                      'Room Manager',
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.displaySmall?.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: theme.colorScheme.onSurface,
-                        letterSpacing: -0.5,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-
-                    // Subtitle
-                    Text(
-                      'Create or join collaboration rooms instantly',
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-
-                    // Storage path
-                    const SizedBox(height: 8),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: _pickStorageDirectory,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.folder_outlined,
-                              size: 14,
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                storagePath != null
-                                    ? 'Saves to: $storagePath'
-                                    : 'Tap to set save folder',
-                                textAlign: TextAlign.center,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                ),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ],
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: kContentWidth),
+            child: CustomScrollView(
+              slivers: [
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Padding(
+                    padding: const EdgeInsets.all(kPagePadding),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const InStepArt(),
+                        const SizedBox(height: 32),
+                        Text('Mysic', style: theme.textTheme.displayMedium),
+                        const SizedBox(height: 4),
+                        Text(
+                          'One song, every phone, in step.',
+                          style: theme.textTheme.bodyLarge?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
                         ),
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-
-                    // Action card container
-                    Card(
-                      elevation: 0,
-                      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(24),
-                        side: BorderSide(
-                          color: theme.colorScheme.outlineVariant.withValues(alpha: 0.5),
+                        const SizedBox(height: 32),
+                        const Spacer(),
+                        FilledButton(
+                          onPressed: () => _open(const CreateRoomScreen()),
+                          child: const Text('Create Room'),
                         ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(24.0),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            CustomButton(
-                              label: 'Create Room',
-                              icon: Icons.add_box_rounded,
-                              onPressed: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (context) => const CreateRoomScreen(),
-                                  ),
-                                );
-                              },
-                            ),
-                            const SizedBox(height: 16),
-                            CustomButton(
-                              label: 'Join Room',
-                              icon: Icons.login_rounded,
-                              isSecondary: true,
-                              onPressed: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (context) => const JoinRoomScreen(),
-                                  ),
-                                );
-                              },
-                            ),
-                          ],
+                        const SizedBox(height: 12),
+                        FilledButton(
+                          onPressed: () => _open(const JoinRoomScreen()),
+                          style: FilledButton.styleFrom(
+                            backgroundColor:
+                                theme.colorScheme.surfaceContainerHighest,
+                            foregroundColor: theme.colorScheme.onSurface,
+                          ),
+                          child: const Text('Join Room'),
                         ),
-                      ),
+                        const SizedBox(height: 8),
+                        TextButton.icon(
+                          onPressed: _pickStorageDirectory,
+                          style: TextButton.styleFrom(
+                            foregroundColor: theme.colorScheme.onSurfaceVariant,
+                          ),
+                          icon: const Icon(Icons.folder_outlined, size: 18),
+                          label: Text(
+                            storagePath != null
+                                ? 'Saves to: $storagePath'
+                                : 'Tap to set save folder',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ),
           ),
         ),

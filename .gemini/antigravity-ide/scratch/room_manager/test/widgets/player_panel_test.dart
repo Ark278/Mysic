@@ -86,8 +86,6 @@ Widget _host(Widget child) => MaterialApp(
 
 OffsetStore _memStore() => OffsetStore(persistence: MemoryPersistence());
 
-IconButton _playButton(WidgetTester t) =>
-    t.widget<IconButton>(find.byKey(const Key('player_play_pause')));
 Slider _slider(WidgetTester t) =>
     t.widget<Slider>(find.byKey(const Key('player_seek')));
 
@@ -99,15 +97,14 @@ void main() {
     expect(formatPlaybackTime(600999), '10:00');
   });
 
-  testWidgets('no track loaded: controls disabled', (tester) async {
+  testWidgets('no track loaded: says so and shows no controls', (tester) async {
     final p = FakePlayback(store: _memStore());
     await tester.pumpWidget(_host(PlayerPanel(playback: p)));
 
-    expect(find.text('No track loaded'), findsOneWidget);
+    expect(find.text('Nothing playing'), findsOneWidget);
     expect(find.byKey(const Key('player_ready_count')), findsNothing);
-    expect(_playButton(tester).onPressed, isNull);
-    expect(_slider(tester).onChanged, isNull);
-    expect(find.text('0:00 / 0:00'), findsOneWidget);
+    expect(find.byKey(const Key('player_play_pause')), findsNothing);
+    expect(find.byKey(const Key('player_seek')), findsNothing);
   });
 
   testWidgets('host: controls enabled, play/pause/seek call the service',
@@ -116,8 +113,9 @@ void main() {
     p.state = _loaded;
     await tester.pumpWidget(_host(PlayerPanel(playback: p)));
 
-    expect(find.text('song.mp3'), findsOneWidget);
-    expect(find.text('1:05 / 3:00'), findsOneWidget);
+    expect(find.text('song'), findsOneWidget);
+    expect(find.text('1:05'), findsOneWidget);
+    expect(find.text('3:00'), findsOneWidget);
     expect(find.byKey(const Key('player_host_hint')), findsNothing);
     expect(_slider(tester).onChanged, isNotNull);
 
@@ -131,7 +129,7 @@ void main() {
     // The ticker refreshes the position while playing.
     p.position = 70000;
     await tester.pump(const Duration(milliseconds: 250));
-    expect(find.text('1:10 / 3:00'), findsOneWidget);
+    expect(find.text('1:10'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('player_play_pause')));
     expect(p.calls.last, 'pause');
@@ -151,7 +149,7 @@ void main() {
     await tester.pumpWidget(_host(PlayerPanel(playback: p)));
 
     expect(find.text('Host controls playback'), findsOneWidget);
-    expect(_playButton(tester).onPressed, isNull);
+    expect(find.byKey(const Key('player_play_pause')), findsNothing);
     expect(_slider(tester).onChanged, isNull);
     expect(_slider(tester).value, 65000);
 
@@ -167,11 +165,11 @@ void main() {
     final p = FakePlayback(store: _memStore());
     p.state = _loaded;
     await tester.pumpWidget(_host(PlayerPanel(playback: p)));
-    expect(find.text('2/3 ready'), findsOneWidget);
+    expect(find.text('2 of 3 phones ready'), findsOneWidget);
 
     p.state = _loaded.copyWith(ready: {'u1': true, 'u2': true, 'u3': true});
     await tester.pump();
-    expect(find.text('3/3 ready'), findsOneWidget);
+    expect(find.text('Ready on 3 phones'), findsOneWidget);
   });
 
   testWidgets('offset buttons change the offset of the loaded store',
@@ -199,17 +197,29 @@ void main() {
     expect(store.offsetMs, 10);
   });
 
-  testWidgets('sync details expand', (tester) async {
+  testWidgets('sync details open in a sheet', (tester) async {
     final p = FakePlayback(store: _memStore());
     await tester.pumpWidget(_host(PlayerPanel(playback: p)));
     expect(find.text('12.5 ms'), findsNothing);
 
-    await tester.tap(find.text('Sync details'));
+    await tester.tap(find.byTooltip('Sync details'));
     await tester.pumpAndSettle();
     expect(find.text('12.5 ms'), findsOneWidget);
     expect(find.text('4 ms'), findsOneWidget);
     expect(find.text('-1.5 ms'), findsOneWidget);
     expect(find.text('30.0 ms'), findsOneWidget);
+  });
+
+  testWidgets('host: at the end of the song the button plays it again',
+      (tester) async {
+    final p = FakePlayback(store: _memStore())..position = 180000;
+    p.state = _loaded.copyWith(status: PlaybackStatus.playing, anchorServerMs: 1);
+    await tester.pumpWidget(_host(PlayerPanel(playback: p)));
+    expect(find.byTooltip('Play again'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('player_play_pause')));
+    expect(p.calls, ['play 0']);
+    p.state = _loaded;
+    await tester.pump();
   });
 
   testWidgets('service disposed before the panel unmounts', (tester) async {
@@ -238,6 +248,15 @@ void main() {
     await tester.pumpWidget(_host(PlayerPanel(playback: host, files: files)));
     await tester.tap(find.byKey(const Key('player_play_shared')));
     expect(host.calls, ['load ${meta!.sha256Hash} track.mp3', 'play 0']);
+
+    // Offered as a switch while something else is loaded, and not at all once
+    // it is the loaded track.
+    host.state = _loaded;
+    await tester.pump();
+    expect(find.text('Switch to track'), findsOneWidget);
+    host.state = _loaded.copyWith(trackHash: meta.sha256Hash);
+    await tester.pump();
+    expect(find.byKey(const Key('player_play_shared')), findsNothing);
 
     final guest = FakePlayback(canControl: false, store: _memStore());
     await tester.pumpWidget(_host(PlayerPanel(playback: guest, files: files)));

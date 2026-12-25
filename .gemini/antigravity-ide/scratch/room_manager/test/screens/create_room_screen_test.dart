@@ -43,7 +43,6 @@ void main() {
     expect(find.text(code), findsOneWidget);
     expect(service.activeRooms.containsKey(code), isTrue);
     expect(service.isHost, isTrue);
-    expect(find.text('Your Room is Ready!'), findsOneWidget);
     expect(find.byType(TextField), findsOneWidget);
   });
 
@@ -72,20 +71,16 @@ void main() {
 
     await openCreate(tester);
     final code = service.hostedRoomCode!;
-    // With the square test font the code row overflows and pushes the copy
-    // button off its hit area, so press it directly.
-    tester
-        .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.copy_rounded))
-        .onPressed!();
+    await tester.tap(find.byTooltip('Copy Code'));
     await tester.pump();
     expect(copied, [code]);
-    expect(find.text('Room code $code copied to clipboard!'), findsOneWidget);
+    expect(find.text('Room code $code copied'), findsOneWidget);
     await tester.pumpAndSettle(const Duration(seconds: 3));
   });
 
-  testWidgets('Cancel goes back without starting a server', (tester) async {
+  testWidgets('Back leaves without starting a server', (tester) async {
     await openCreate(tester);
-    await tester.tap(find.text('Cancel'));
+    await tester.pageBack();
     await tester.pumpAndSettle();
     expect(find.byType(CreateRoomScreen), findsNothing);
     expect(find.text('launch'), findsOneWidget);
@@ -119,7 +114,8 @@ void main() {
     expect(service.roomManager!.users.single.name, 'Host');
     expect(find.text('Jazz Night'), findsOneWidget);
     expect(find.text(code), findsOneWidget);
-    expect(find.text('HOST'), findsOneWidget);
+    expect(find.text('You'), findsOneWidget);
+    expect(find.text('Host'), findsOneWidget);
     // pushReplacement: the create screen is gone from the stack.
     expect(find.byType(CreateRoomScreen, skipOffstage: false), findsNothing);
 

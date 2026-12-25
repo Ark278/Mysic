@@ -7,6 +7,8 @@ import '../player/playback_service.dart';
 import '../player/playback_state.dart';
 import '../services/file_transfer_service.dart';
 import '../sync/offset_store.dart';
+import '../theme.dart';
+import 'names.dart';
 import 'offset_controls.dart';
 
 /// Formats milliseconds as `m:ss`.
@@ -17,9 +19,10 @@ String formatPlaybackTime(int ms) {
   return '$minutes:${seconds.toString().padLeft(2, '0')}';
 }
 
-/// Room player card: track, play/pause, seek bar, ready count, the ±10 ms
-/// sync offset and sync diagnostics. Only the host can control playback;
-/// everyone sees the same position.
+/// The room's player: the "stage" with the track, seek bar and play button,
+/// and below it this device's ±10 ms sync offset. Only the host can control
+/// playback; everyone sees the same position. Sync diagnostics are one tap
+/// away, behind the info button.
 class PlayerPanel extends StatefulWidget {
   const PlayerPanel({
     super.key,
@@ -123,185 +126,354 @@ class _PlayerPanelState extends State<PlayerPanel> {
     p.play(0);
   }
 
+  void _showSyncDetails() {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => _SyncDetails(playback: widget.playback),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final p = widget.playback;
-    final state = p.state;
-    final canControl = p.canControl;
-    final hasTrack = state.trackHash != null;
-    final duration = p.durationMs ?? 0;
-    final position = p.positionMs.clamp(0, duration > 0 ? duration : 0);
-    final sliderValue = (_dragValue ?? position.toDouble())
-        .clamp(0.0, duration > 0 ? duration.toDouble() : 0.0);
-    final readyCount = state.ready.values.where((r) => r).length;
-    final available = widget.files?.lastAvailableMetadata;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _buildStage(context),
+        const SizedBox(height: 20),
+        _buildOffset(context),
+      ],
+    );
+  }
 
-    return Card(
-      elevation: 0,
-      color: theme.colorScheme.secondaryContainer.withValues(alpha: 0.25),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: BorderSide(
-          color: theme.colorScheme.secondary.withValues(alpha: 0.15),
-        ),
-      ),
+  Widget _buildStage(BuildContext context) {
+    final stage = StageColors.of(context);
+    final text = Theme.of(context).textTheme;
+    final state = widget.playback.state;
+    final hasTrack = state.trackHash != null;
+    final fileName = state.fileName;
+
+    return Material(
+      color: stage.background,
+      borderRadius: BorderRadius.circular(28),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+        padding: const EdgeInsets.fromLTRB(24, 24, 24, 20),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              children: [
-                Icon(Icons.music_note_rounded,
-                    size: 20, color: theme.colorScheme.primary),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    state.fileName ?? (hasTrack ? 'Unnamed track' : 'No track loaded'),
-                    key: const Key('player_track_name'),
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-                if (hasTrack)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.secondaryContainer,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      '$readyCount/${state.ready.length} ready',
-                      key: const Key('player_ready_count'),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: theme.colorScheme.onSecondaryContainer,
-                      ),
-                    ),
-                  ),
-              ],
+            Text(
+              fileName != null
+                  ? songTitle(fileName)
+                  : hasTrack
+                      ? 'Unnamed track'
+                      : 'Nothing playing',
+              key: const Key('player_track_name'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: text.headlineSmall?.copyWith(color: stage.foreground),
             ),
-            if (canControl && available != null) ...[
-              const SizedBox(height: 8),
-              FilledButton.tonalIcon(
-                key: const Key('player_play_shared'),
-                onPressed: () => _playShared(available),
-                icon: const Icon(Icons.queue_music_rounded),
-                label: Text(
-                  'Play shared file: ${available.fileName}',
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-            Row(
-              children: [
-                IconButton.filled(
-                  key: const Key('player_play_pause'),
-                  tooltip: state.isPlaying ? 'Pause' : 'Play',
-                  onPressed: canControl && hasTrack
-                      ? (state.isPlaying ? p.pause : () => p.play())
-                      : null,
-                  icon: Icon(state.isPlaying
-                      ? Icons.pause_rounded
-                      : Icons.play_arrow_rounded),
-                ),
-                Expanded(
-                  child: Slider(
-                    key: const Key('player_seek'),
-                    value: sliderValue,
-                    max: duration > 0 ? duration.toDouble() : 1,
-                    onChanged: canControl && hasTrack && duration > 0
-                        ? (v) => setState(() => _dragValue = v)
-                        : null,
-                    onChangeEnd: canControl && hasTrack && duration > 0
-                        ? (v) {
-                            setState(() => _dragValue = null);
-                            p.seek(v.round());
-                          }
-                        : null,
-                  ),
-                ),
-              ],
-            ),
-            Row(
-              children: [
-                Text(
-                  '${formatPlaybackTime(sliderValue.round())} / '
-                  '${formatPlaybackTime(duration)}',
-                  key: const Key('player_time'),
-                  style: theme.textTheme.bodySmall,
-                ),
-                const Spacer(),
-                if (state.status == PlaybackStatus.preparing)
-                  Text('Preparing…', style: theme.textTheme.bodySmall),
-                if (!canControl)
-                  Text(
-                    'Host controls playback',
-                    key: const Key('player_host_hint'),
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Text('Sync offset', style: theme.textTheme.labelLarge),
-                const Spacer(),
-                if (_store != null)
-                  FittedBox(child: OffsetControls(store: _store!))
-                else
-                  const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-              ],
-            ),
-            Theme(
-              data: theme.copyWith(dividerColor: Colors.transparent),
-              child: ExpansionTile(
-                key: const Key('player_sync_details'),
-                tilePadding: EdgeInsets.zero,
-                childrenPadding: const EdgeInsets.only(bottom: 8),
-                dense: true,
-                title: Text('Sync details', style: theme.textTheme.labelLarge),
-                children: [
-                  _detail(theme, 'Clock offset',
-                      '${p.syncedOffsetMs.toStringAsFixed(1)} ms'),
-                  _detail(theme, 'RTT', p.rttMs == null ? '—' : '${p.rttMs} ms'),
-                  _detail(
-                      theme,
-                      'Last drift error',
-                      p.lastDriftErrorMs == null
-                          ? '—'
-                          : '${p.lastDriftErrorMs!.toStringAsFixed(1)} ms'),
-                  _detail(theme, 'Start cost',
-                      '${p.playStartCostMs.toStringAsFixed(1)} ms'),
-                ],
-              ),
-            ),
+            const SizedBox(height: 4),
+            if (hasTrack)
+              ..._buildTransport(stage, text)
+            else
+              ..._buildIdle(stage, text),
           ],
         ),
       ),
     );
   }
 
-  Widget _detail(ThemeData theme, String label, String value) {
+  List<Widget> _buildIdle(StageColors stage, TextTheme text) {
+    final canControl = widget.playback.canControl;
+    final available = widget.files?.lastAvailableMetadata;
+    final canStart = canControl && available != null;
+    return [
+      Text(
+        !canControl
+            ? 'The host picks the music.'
+            : canStart
+                ? 'Ready to play for the room.'
+                : 'Share an MP3 to start the music.',
+        style: text.bodyMedium?.copyWith(color: stage.muted),
+      ),
+      if (canStart) ...[
+        const SizedBox(height: 20),
+        FilledButton.icon(
+          key: const Key('player_play_shared'),
+          onPressed: () => _playShared(available),
+          style: FilledButton.styleFrom(
+            backgroundColor: stage.control,
+            foregroundColor: stage.onControl,
+          ),
+          icon: const Icon(Icons.play_arrow_rounded),
+          label: Text(
+            'Play ${songTitle(available.fileName)}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ],
+      const SizedBox(height: 4),
+    ];
+  }
+
+  List<Widget> _buildTransport(StageColors stage, TextTheme text) {
+    final p = widget.playback;
+    final state = p.state;
+    final canControl = p.canControl;
+    final duration = p.durationMs ?? 0;
+    final position = p.positionMs.clamp(0, duration > 0 ? duration : 0);
+    final sliderValue = (_dragValue ?? position.toDouble())
+        .clamp(0.0, duration > 0 ? duration.toDouble() : 0.0);
+    final canSeek = canControl && duration > 0;
+    final available = widget.files?.lastAvailableMetadata;
+    final canSwitch = canControl &&
+        available != null &&
+        available.sha256Hash != state.trackHash;
+    // The room stays in "playing" when a song runs out, and the last reported
+    // position can be a little short of the duration.
+    final atEnd = duration > 0 && position >= duration - 300;
+    final timeStyle = text.bodySmall?.copyWith(
+      color: stage.muted,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+
+    return [
+      Text(
+        atEnd ? 'Finished' : _readyText(state),
+        key: const Key('player_ready_count'),
+        style: text.bodyMedium?.copyWith(color: stage.muted),
+      ),
+      const SizedBox(height: 12),
+      SliderTheme(
+        data: SliderThemeData(
+          trackHeight: 4,
+          activeTrackColor: stage.control,
+          inactiveTrackColor: stage.track,
+          thumbColor: stage.control,
+          overlayColor: stage.control.withValues(alpha: 0.12),
+          disabledActiveTrackColor: stage.control,
+          disabledInactiveTrackColor: stage.track,
+          disabledThumbColor: stage.control,
+          // Without a thumb the bar reads as progress, not as a control.
+          thumbShape: const RoundSliderThumbShape(
+              enabledThumbRadius: 8, disabledThumbRadius: 0),
+          trackShape: const _FullWidthTrackShape(),
+        ),
+        child: Slider(
+          key: const Key('player_seek'),
+          value: sliderValue,
+          max: duration > 0 ? duration.toDouble() : 1,
+          semanticFormatterCallback: (v) => formatPlaybackTime(v.round()),
+          onChanged: canSeek ? (v) => setState(() => _dragValue = v) : null,
+          onChangeEnd: canSeek
+              ? (v) {
+                  setState(() => _dragValue = null);
+                  p.seek(v.round());
+                }
+              : null,
+        ),
+      ),
+      Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(formatPlaybackTime(sliderValue.round()),
+              key: const Key('player_time'), style: timeStyle),
+          Text(formatPlaybackTime(duration),
+              key: const Key('player_duration'), style: timeStyle),
+        ],
+      ),
+      const SizedBox(height: 8),
+      if (canControl)
+        Center(
+          child: IconButton(
+            key: const Key('player_play_pause'),
+            tooltip: atEnd
+                ? 'Play again'
+                : state.isPlaying
+                    ? 'Pause'
+                    : 'Play',
+            onPressed: atEnd
+                ? () => p.play(0)
+                : state.isPlaying
+                    ? p.pause
+                    : () => p.play(),
+            style: IconButton.styleFrom(
+              backgroundColor: stage.control,
+              foregroundColor: stage.onControl,
+              fixedSize: const Size.square(68),
+            ),
+            iconSize: 38,
+            icon: Icon(atEnd
+                ? Icons.replay_rounded
+                : state.isPlaying
+                    ? Icons.pause_rounded
+                    : Icons.play_arrow_rounded),
+          ),
+        )
+      else
+        Text(
+          'Host controls playback',
+          key: const Key('player_host_hint'),
+          textAlign: TextAlign.center,
+          style: text.bodyMedium?.copyWith(color: stage.muted),
+        ),
+      if (canSwitch) ...[
+        const SizedBox(height: 8),
+        TextButton(
+          key: const Key('player_play_shared'),
+          onPressed: () => _playShared(available),
+          style: TextButton.styleFrom(foregroundColor: stage.foreground),
+          child: Text(
+            'Switch to ${songTitle(available.fileName)}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ],
+    ];
+  }
+
+  String _readyText(PlaybackState state) {
+    final total = state.ready.length;
+    final ready = state.ready.values.where((r) => r).length;
+    final phones = total == 1 ? 'phone' : 'phones';
+    if (ready < total) return '$ready of $total $phones ready';
+    return state.isPlaying ? 'Playing on $total $phones' : 'Ready on $total $phones';
+  }
+
+  Widget _buildOffset(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurfaceVariant;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Sync offset', style: theme.textTheme.titleMedium),
+                  Text(
+                    'Hear an echo? Nudge this phone.',
+                    style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              key: const Key('player_sync_details'),
+              tooltip: 'Sync details',
+              alignment: Alignment.centerRight,
+              padding: EdgeInsets.zero,
+              color: muted,
+              icon: const Icon(Icons.info_outline_rounded),
+              onPressed: _showSyncDetails,
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (_store != null)
+          OffsetControls(store: _store!)
+        else
+          const SizedBox(
+            height: 48,
+            child: Center(
+              child: SizedBox.square(
+                dimension: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// Seek bar track that spans the full width, lined up with the text around it.
+class _FullWidthTrackShape extends RoundedRectSliderTrackShape {
+  const _FullWidthTrackShape();
+
+  @override
+  Rect getPreferredRect({
+    required RenderBox parentBox,
+    Offset offset = Offset.zero,
+    required SliderThemeData sliderTheme,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+  }) {
+    final height = sliderTheme.trackHeight ?? 4;
+    return Rect.fromLTWH(
+      offset.dx,
+      offset.dy + (parentBox.size.height - height) / 2,
+      parentBox.size.width,
+      height,
+    );
+  }
+}
+
+/// Bottom sheet: how the offset works, and live sync measurements.
+class _SyncDetails extends StatelessWidget {
+  const _SyncDetails({required this.playback});
+
+  final PlaybackService playback;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+        child: ListenableBuilder(
+          listenable: playback,
+          builder: (context, _) {
+            final drift = playback.lastDriftErrorMs;
+            final rtt = playback.rttMs;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('Sync details', style: theme.textTheme.titleLarge),
+                const SizedBox(height: 8),
+                Text(
+                  'If this phone is ahead of the others, tap +10 ms to delay it. '
+                  'If it is behind, tap −10 ms. Other phones are not affected.',
+                  style: theme.textTheme.bodyMedium
+                      ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                ),
+                const SizedBox(height: 16),
+                _row(theme, 'Clock offset',
+                    '${playback.syncedOffsetMs.toStringAsFixed(1)} ms'),
+                _row(theme, 'Network round trip', rtt == null ? '—' : '$rtt ms'),
+                _row(theme, 'Last drift error',
+                    drift == null ? '—' : '${drift.toStringAsFixed(1)} ms'),
+                _row(theme, 'Start delay',
+                    '${playback.playStartCostMs.toStringAsFixed(1)} ms'),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _row(ThemeData theme, String label, String value) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
+      padding: const EdgeInsets.symmetric(vertical: 6),
       child: Row(
         children: [
-          Text(label, style: theme.textTheme.bodySmall),
-          const Spacer(),
-          Text(value,
-              style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace')),
+          Expanded(child: Text(label, style: theme.textTheme.bodyMedium)),
+          Text(
+            value,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
         ],
       ),
     );

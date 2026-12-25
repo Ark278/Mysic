@@ -49,18 +49,17 @@ void main() {
     await finishScanTimer(tester);
   });
 
-  testWidgets('lists discovered rooms with address and member count',
+  testWidgets('lists discovered rooms with code and member count',
       (tester) async {
     await openJoin(tester);
-    await announce(tester, 'Jazz', members: 3, host: '10.0.0.7', port: 5000);
+    await announce(tester, 'Jazz', code: 'JAZZ01', members: 3, host: '10.0.0.7', port: 5000);
     await announce(tester, 'Rock', members: 1, host: '10.0.0.8');
 
     expect(find.text('Scanning for nearby rooms...'), findsNothing);
     expect(find.text('Jazz'), findsOneWidget);
-    expect(find.text('10.0.0.7:5000'), findsOneWidget);
-    expect(find.text('3 users'), findsOneWidget);
+    expect(find.text('Code JAZZ01, 3 people'), findsOneWidget);
     expect(find.text('Rock'), findsOneWidget);
-    expect(find.text('1 user'), findsOneWidget);
+    expect(find.text('Code ABC123, 1 person'), findsOneWidget);
 
     bonsoir.lastDiscovery.emit(BonsoirDiscoveryServiceLostEvent(
         service: roomService('Jazz', host: '10.0.0.7', port: 5000)));
@@ -126,8 +125,8 @@ void main() {
     expect(host.roomManager!.users.map((u) => u.name), contains('You'));
     expect(find.byType(JoinRoomScreen, skipOffstage: false), findsNothing);
     expect(find.text('Jazz'), findsOneWidget); // app bar title
-    expect(find.text('HOST'), findsOneWidget);
-    expect(find.text('YOU'), findsOneWidget);
+    expect(find.text('Host'), findsOneWidget);
+    expect(find.text('You'), findsOneWidget);
 
     await unmountApp(tester);
     await finishScanTimer(tester);
@@ -143,7 +142,7 @@ void main() {
     await pumpUntil(
         tester, () => find.text('Something went wrong').evaluate().isNotEmpty,
         reason: 'error state');
-    expect(find.textContaining('Failed to connect to host'), findsOneWidget);
+    expect(find.textContaining('Could not connect to Ghost'), findsOneWidget);
     expect(find.byType(RoomScreen), findsNothing);
 
     await tester.tap(find.text('Try Again'));
