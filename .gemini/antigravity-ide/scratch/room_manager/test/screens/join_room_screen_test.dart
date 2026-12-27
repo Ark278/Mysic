@@ -5,6 +5,7 @@ import 'package:room_manager/screens/room_screen.dart';
 import 'package:room_manager/services/room_service.dart';
 
 import '../services/fake_bonsoir.dart';
+import '../services/fake_lan_scanner.dart';
 import 'screen_test_utils.dart';
 
 void main() {
@@ -18,7 +19,7 @@ void main() {
 
   Future<void> openJoin(WidgetTester tester) async {
     prepareScreenTest(tester);
-    await tester.pumpWidget(testApp(service, const Launcher(JoinRoomScreen())));
+    await tester.pumpWidget(testApp(service, Launcher(JoinRoomScreen(scanner: FakeLanScanner()))));
     await tester.tap(find.text('launch'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
