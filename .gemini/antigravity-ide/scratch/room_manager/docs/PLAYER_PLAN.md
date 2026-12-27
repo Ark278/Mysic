@@ -53,7 +53,7 @@ every device:  PlaybackService ── ClockSync ── SyncPlayer(just_audio) �
 ### 2.1 Clock sync
 
 - Client sends `CLOCK_PING {t0}`; host replies only to that socket with `CLOCK_PONG {t0, ts}` where `ts` is the host's monotonic clock (a `Stopwatch` anchored to epoch at server start). Never relayed.
-- `rtt = t1 − t0`, `offset = ts − (t0 + t1)/2`. 10 samples on join, keep 3 lowest RTT, median. Re-sync every 15 s with 3 samples; reject RTT > 2× best (+5 ms slack); 60 s sample window.
+- `rtt = t1 − t0`, `offset = ts − (t0 + t1)/2`. 10 samples on join, re-sync every 15 s with 3 samples. A sample's uncertainty is `rtt/2` plus 50 ppm of its age; the median of the 3 best counts, so good samples stay in use (up to 10 min) while the Wi-Fi is slow. Three samples in a row that contradict the kept ones mean a clock jumped, and replace them.
 - The host's own PlaybackService uses offset 0 directly.
 - Implemented in `lib/sync/clock_sync.dart` (pure Dart, tested).
 
@@ -92,11 +92,19 @@ On `PLAYER_PLAY` the hub waits for all ready members (max 3 s), then sets
 2. When `status == playing`: target local time = `toLocal(anchorServerMs + startPos + userOffsetMs − outputLatencyMs)`. Positive `userOffsetMs` = this device plays later.
    - Future: seek to `startPos`, `Timer` until target − 20 ms, spin on the stopwatch, `play()`.
    - Past (late join): seek to `serverNow − anchorServerMs − userOffsetMs + seekCost`, `play()`.
-3. Learn `playStartCostMs` (play() → position moving) as a moving average.
+3. Learn `playStartCostMs` (play() → sound) as a moving average. On Android just_audio extrapolates its position from the moment play() is called and corrects it only when sound comes out, so the cost is measured 1.2 s after the start, not at the first movement.
 
 ### 2.5 Drift correction
 
-Every 1 s: `err = position − (serverNow − anchor − userOffsetMs)`, smoothed over 3 readings. ≤ 8 ms: nothing; 8–60 ms: `setSpeed(1 ∓ 0.02)` for `|err|/0.02` ms; > 60 ms: seek. Implemented in `lib/sync/drift_controller.dart`.
+Every 1 s, but not within 1.2 s of a start or seek: `err = position − (serverNow − anchor − userOffsetMs)`, median of 3 readings. Every correction can be heard, so they are kept rare:
+
+- After a start or offset change, trim to within 8 ms. After that, act only above 25 ms.
+- Up to 250 ms: `setSpeed(1 ∓ 0.02)` (0.04 above 60 ms) for `|err|/rate` ms.
+- Above 250 ms: seek, aiming ahead by the measured silence a seek causes. At most one per 15 s, and the gap doubles each time until the next start; in between, nudge.
+
+Up to 0.1.1 this seeked for anything above 60 ms without allowing for the player's start delay, so on phones with a longer delay it missed and seeked again every 3 s (the "glitchy playback" bug). `test/player/smooth_playback_test.dart` covers it with a simulated Android player.
+
+Implemented in `lib/sync/drift_controller.dart`.
 
 ### 2.6 ±10 ms buttons
 

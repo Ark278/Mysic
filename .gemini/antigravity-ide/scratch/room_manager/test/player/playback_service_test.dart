@@ -164,6 +164,7 @@ void main() {
       closeTo(host.backend.position.inMilliseconds - 100, 15),
     );
 
+    await sleepMs(60); // let the seek settle
     await a.offset.set(110); // +10 ms: left to the drift controller
     final seeks = a.backend.seeks.length;
     await sleepMs(20);
@@ -185,7 +186,7 @@ void main() {
     await playingEverywhere(all());
     await sleepMs(100);
 
-    b.backend.jump(200);
+    b.backend.jump(400);
     DriftAction? action;
     for (var i = 0; i < 3; i++) {
       action = b.svc.driftTick();
@@ -195,8 +196,8 @@ void main() {
     expect(b.backend.position.inMilliseconds - b.svc.expectedPositionNowMs!,
         inInclusiveRange(-8, 8));
 
-    b.backend.rate = 0.96; // runs 4% slow
-    await sleepMs(500); // ~20 ms behind
+    b.backend.rate = 0.92; // runs 8% slow
+    await sleepMs(500); // ~40 ms behind
     for (var i = 0; i < 3; i++) {
       action = b.svc.driftTick();
     }

@@ -76,6 +76,26 @@ void main() {
     expect(c.offsetMs, 1000);
   });
 
+  test('a good sample is kept while the network is slow', () {
+    final c = ClockSync(nowMs: () => 0);
+    c.addSample(0, 502, 4); // offset 500
+    // For minutes only slow, lopsided pings: up to 40 ms off.
+    for (var t = 15000; t <= 300000; t += 15000) {
+      c.addSample(t, t + 500 + 80, t + 80);
+    }
+    expect(c.offsetMs, 500);
+  });
+
+  test('follows a clock jump after three samples that agree', () {
+    final c = ClockSync(nowMs: () => 0);
+    c.addSample(0, 502, 4); // offset 500
+    expect(c.addSample(1000, 10002, 1004), isFalse); // offset 9000
+    expect(c.offsetMs, 500);
+    c.addSample(1050, 10052, 1054);
+    expect(c.addSample(1100, 10102, 1104), isTrue);
+    expect(c.offsetMs, 9000);
+  });
+
   test('old samples age out so a latency increase is accepted', () {
     final c = ClockSync(nowMs: () => 0, maxSampleAgeMs: 1000);
     c.addSample(0, 502, 4); // rtt 4
