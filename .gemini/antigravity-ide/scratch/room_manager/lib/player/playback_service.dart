@@ -333,6 +333,10 @@ class PlaybackService extends ChangeNotifier {
   void _applyState(PlaybackState next) {
     _state = next;
     if (next.trackHash != _preparingHash) _onTrackChanged(next.trackHash);
+    // After a reconnect the host no longer knows that this device is ready.
+    if (hub == null && isReady && next.ready[roomManager.userId] == false) {
+      _sendReady(_loadedHash!, true, _durationMs);
+    }
     _reconcile();
     _notify();
   }

@@ -16,6 +16,10 @@ class FakeBonsoirPlatform extends BonsoirPlatformInterface {
   /// When set, resolveService() answers found services with this host.
   String? resolveHost = '10.0.0.7';
 
+  /// How long the platform takes to confirm that an action has started. As on
+  /// Android, a stop before that has no effect.
+  Duration? confirmDelay;
+
   FakeDiscoveryAction get lastDiscovery => discoveries.last;
   FakeBroadcastAction get lastBroadcast => broadcasts.last;
 
@@ -31,7 +35,7 @@ class FakeBonsoirPlatform extends BonsoirPlatformInterface {
     BonsoirService service, {
     bool printLogs = kDebugMode,
   }) {
-    final a = FakeBroadcastAction(service, failInitialize);
+    final a = FakeBroadcastAction(service, this, failInitialize);
     broadcasts.add(a);
     return a;
   }
@@ -56,6 +60,7 @@ class FakeDiscoveryAction extends BonsoirAction<BonsoirDiscoveryEvent>
   final bool _fail;
   final _events = StreamController<BonsoirDiscoveryEvent>.broadcast();
   bool _initialized = false;
+  bool _confirmed = false;
   bool started = false;
   bool stopped = false;
   final List<BonsoirService> resolveRequests = [];
@@ -77,10 +82,21 @@ class FakeDiscoveryAction extends BonsoirAction<BonsoirDiscoveryEvent>
   bool get isStopped => stopped;
 
   @override
-  Future<void> start() async => started = true;
+  Future<void> start() async {
+    started = true;
+    void confirm() {
+      _confirmed = true;
+      _events.add(const BonsoirDiscoveryStartedEvent());
+    }
+
+    final delay = _platform.confirmDelay;
+    delay == null ? confirm() : Timer(delay, confirm);
+  }
 
   @override
-  Future<void> stop() async => stopped = true;
+  Future<void> stop() async {
+    if (_confirmed) stopped = true;
+  }
 
   void emit(BonsoirDiscoveryEvent e) => _events.add(e);
 
@@ -98,17 +114,20 @@ class FakeDiscoveryAction extends BonsoirAction<BonsoirDiscoveryEvent>
 }
 
 class FakeBroadcastAction extends BonsoirAction<BonsoirBroadcastEvent> {
-  FakeBroadcastAction(this.service, this._fail);
+  FakeBroadcastAction(this.service, this._platform, this._fail);
 
   final BonsoirService service;
+  final FakeBonsoirPlatform _platform;
   final bool _fail;
+  final _events = StreamController<BonsoirBroadcastEvent>.broadcast();
+  bool _confirmed = false;
   bool initialized = false;
   bool started = false;
   bool stopped = false;
 
   @override
   Stream<BonsoirBroadcastEvent>? get eventStream =>
-      const Stream<BonsoirBroadcastEvent>.empty();
+      initialized ? _events.stream : null;
 
   @override
   Future<void> initialize() async {
@@ -123,10 +142,21 @@ class FakeBroadcastAction extends BonsoirAction<BonsoirBroadcastEvent> {
   bool get isStopped => stopped;
 
   @override
-  Future<void> start() async => started = true;
+  Future<void> start() async {
+    started = true;
+    void confirm() {
+      _confirmed = true;
+      _events.add(BonsoirBroadcastStartedEvent(service: service));
+    }
+
+    final delay = _platform.confirmDelay;
+    delay == null ? confirm() : Timer(delay, confirm);
+  }
 
   @override
-  Future<void> stop() async => stopped = true;
+  Future<void> stop() async {
+    if (_confirmed) stopped = true;
+  }
 }
 
 /// A service as the platform reports it (host is null until resolved).

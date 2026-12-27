@@ -54,6 +54,16 @@ class RoomManager extends ChangeNotifier {
     'FILE_TRANSFER_STATUS',
   };
 
+  /// Where the host answers `GET` with what phones looking for a room show:
+  /// `{app, name, code, members}`.
+  static const String infoPath = '/room';
+  static const String infoApp = 'mysic';
+
+  /// How often a client checks that the host is still there.
+  static const Duration pingInterval = Duration(seconds: 10);
+
+  static const Duration _connectTimeout = Duration(seconds: 5);
+
   HttpServer? _server;
   WebSocket? _socket;
   final Map<String, WebSocket> _clients = {};
@@ -74,6 +84,14 @@ class RoomManager extends ChangeNotifier {
   String? _roomEndedReason;
 
   String? _roomCode;
+  String _roomName = '';
+
+  // Client: how to get back in after the connection drops.
+  int _port = 0;
+  Duration _reconnectWindow = Duration.zero;
+  bool _joined = false;
+  bool _rejected = false;
+  bool _reconnecting = false;
 
   RoomManager._({
     required String userId,
@@ -88,7 +106,13 @@ class RoomManager extends ChangeNotifier {
   String get userName => _userName;
   String get deviceId => _deviceId;
   bool get isHost => _server != null;
-  bool get hasConnection => isHost || _socket != null;
+
+  /// Whether this device is in the room. Stays true while a client is trying
+  /// to get a dropped connection back ([isReconnecting]).
+  bool get hasConnection => isHost || _socket != null || _reconnecting;
+
+  /// Client: the connection dropped and is being restored.
+  bool get isReconnecting => _reconnecting;
   String? get hostIp => _hostIp;
   String? get hostAddress => _hostAddress;
   String? get roomCode => _roomCode;
@@ -156,6 +180,7 @@ class RoomManager extends ChangeNotifier {
     required String userName,
     required String deviceId,
     required String roomCode,
+    String roomName = '',
   }) async {
     final manager = RoomManager._(
       userId: userId,
@@ -163,6 +188,7 @@ class RoomManager extends ChangeNotifier {
       deviceId: deviceId,
     );
     manager._roomCode = roomCode;
+    manager._roomName = roomName;
     manager._users.add(RoomUser(
       id: userId,
       name: userName,
@@ -212,6 +238,9 @@ class RoomManager extends ChangeNotifier {
     print('  Final _hostAddress: ${manager._hostAddress}');
   }
 
+  /// Joins the room at [host]. If the connection drops later without the host
+  /// ending the room, the client tries to get back in for [reconnectWindow]
+  /// before it gives up.
   static Future<RoomManager> createClient({
     required String host,
     required int port,
@@ -219,6 +248,7 @@ class RoomManager extends ChangeNotifier {
     required String userName,
     required String deviceId,
     required String roomCode,
+    Duration reconnectWindow = Duration.zero,
   }) async {
     final manager = RoomManager._(
       userId: userId,
@@ -226,24 +256,63 @@ class RoomManager extends ChangeNotifier {
       deviceId: deviceId,
     );
     manager._hostIp = host;
+    manager._port = port;
+    manager._reconnectWindow = reconnectWindow;
     manager._roomCode = roomCode;
     manager._users.add(RoomUser(id: userId, name: userName, deviceId: deviceId));
 
-    manager._socket = await WebSocket.connect('ws://$host:$port');
-    manager._listenOnSocket(manager._socket!);
-
-    manager._send({
-      'type': 'JOIN_ROOM',
-      'payload': {
-        'userId': userId,
-        'userName': userName,
-        'deviceId': deviceId,
-        'roomCode': roomCode,
-      },
-    });
-
+    await manager._connect();
     manager._notify();
     return manager;
+  }
+
+  /// Client: opens the connection to the host and asks to join.
+  Future<void> _connect() async {
+    final connecting = WebSocket.connect('ws://$_hostIp:$_port');
+    final WebSocket socket;
+    try {
+      socket = await connecting.timeout(_connectTimeout);
+    } on TimeoutException {
+      // Should it still open later, nobody is waiting for it.
+      unawaited(connecting.then<void>((s) => s.close(), onError: (_) {}));
+      rethrow;
+    }
+    if (_disposed || _leftLocally) {
+      unawaited(socket.close());
+      return;
+    }
+    socket.pingInterval = pingInterval;
+    _socket = socket;
+    _listenOnSocket(socket);
+    _send({
+      'type': 'JOIN_ROOM',
+      'payload': {
+        'userId': _userId,
+        'userName': _userName,
+        'deviceId': _deviceId,
+        'roomCode': _roomCode,
+      },
+    });
+  }
+
+  /// Client: tries to get back into the room until [_reconnectWindow] is over.
+  Future<void> _reconnect() async {
+    _reconnecting = true;
+    print('[CLIENT RECONNECTING]');
+    _notify();
+    final elapsed = Stopwatch()..start();
+    while (!_leftLocally && _socket == null && elapsed.elapsed < _reconnectWindow) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (_leftLocally) break;
+      try {
+        await _connect();
+      } catch (e) {
+        print('[CLIENT RECONNECTING] $e');
+      }
+    }
+    _reconnecting = false;
+    if (_socket == null) _users.clear();
+    _notify();
   }
 
   void _transformAndListen() {
@@ -260,8 +329,26 @@ class RoomManager extends ChangeNotifier {
           if (addr != null) _clientAddresses[webSocket] = addr;
           _listenOnSocket(webSocket);
         });
+      } else {
+        _answerInfo(request);
       }
     });
+  }
+
+  void _answerInfo(HttpRequest request) {
+    final response = request.response;
+    if (request.method == 'GET' && request.uri.path == infoPath) {
+      response.headers.contentType = ContentType.json;
+      response.write(jsonEncode({
+        'app': infoApp,
+        'name': _roomName,
+        'code': _roomCode,
+        'members': _users.length,
+      }));
+    } else {
+      response.statusCode = HttpStatus.notFound;
+    }
+    response.close().catchError((Object _) {});
   }
 
   void _listenOnSocket(WebSocket socket) {
@@ -284,6 +371,14 @@ class RoomManager extends ChangeNotifier {
     if (socket == _socket) {
       print('[CLIENT DISCONNECTED] Client connection to host closed.');
       _socket = null;
+      if (_joined &&
+          !_rejected &&
+          !_leftLocally &&
+          _roomEndedReason == null &&
+          _reconnectWindow > Duration.zero) {
+        if (!_reconnecting) _reconnect();
+        return;
+      }
       if (_server == null) {
         _users.clear();
       }
@@ -306,7 +401,10 @@ class RoomManager extends ChangeNotifier {
     final payload = message['payload'] as Map<String, dynamic>?;
     if (type == null || payload == null) return;
 
+    if (type == 'JOIN_REJECTED' && socket == _socket) _rejected = true;
+
     if (type == 'ROOM_STATE') {
+      if (socket == _socket) _joined = true;
       final usersData = payload['users'] as List<dynamic>?;
       if (usersData != null) {
         _users.clear();
@@ -348,6 +446,7 @@ class RoomManager extends ChangeNotifier {
       }
       final userName = payload['userName'] as String? ?? userId;
       final deviceId = payload['deviceId'] as String? ?? '';
+      final before = _users.length;
 
       // Evict stale entries with the same deviceId (reconnection from same
       // device). The host's own entry is never evicted.
@@ -380,6 +479,10 @@ class RoomManager extends ChangeNotifier {
           try { oldSocket.close(); } catch (_) {}
         }
       }
+
+      // Let listeners see a returning member leave first, so that they send
+      // it the current state like any other new member.
+      if (_users.length < before) _notify();
 
       _clients[userId] = socket;
       _users.add(RoomUser(
@@ -582,6 +685,7 @@ class RoomManager extends ChangeNotifier {
       return;
     }
     _leftLocally = true;
+    _reconnecting = false;
     _send({
       'type': 'LEAVE_ROOM',
       'payload': {'userId': _userId, 'deviceId': _deviceId},
@@ -599,6 +703,7 @@ class RoomManager extends ChangeNotifier {
   /// server port is released.
   Future<void> endRoom({bool notifyClients = true}) {
     _leftLocally = true;
+    _reconnecting = false;
     if (_server != null && notifyClients) {
       sendToAll({
         'type': 'ROOM_ENDED',

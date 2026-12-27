@@ -20,8 +20,15 @@ class RoomService extends ChangeNotifier {
   RoomService({
     AudioBackend Function()? audioBackendFactory,
     OffsetStore? offsetStore,
+    this.reconnectWindow = const Duration(seconds: 20),
   }) : _audioBackendFactory = audioBackendFactory ?? JustAudioBackend.new,
        _offsetStore = offsetStore;
+
+  /// How long a client tries to get back in after losing the host.
+  final Duration reconnectWindow;
+
+  /// Whether this device lost the host and is trying to get back in.
+  bool get isReconnecting => _roomManager?.isReconnecting ?? false;
 
   final Map<String, Room> _activeRooms = {};
   Room? _currentRoom;
@@ -160,10 +167,6 @@ class RoomService extends ChangeNotifier {
     );
   }
 
-  void updateHostAdvertisement(int memberCount) {
-    _hostService.updateMemberCount(memberCount);
-  }
-
   void stopHostAdvertisement() {
     _hostService.stop();
   }
@@ -189,6 +192,7 @@ class RoomService extends ChangeNotifier {
       userName: userName,
       deviceId: deviceId,
       roomCode: roomCode,
+      roomName: _roomName,
     );
     _hostPort = port;
     _hostedRoomCode = roomCode;
@@ -254,6 +258,7 @@ class RoomService extends ChangeNotifier {
       userName: userName,
       deviceId: deviceId,
       roomCode: roomCode,
+      reconnectWindow: reconnectWindow,
     );
     _lastEndReason = null;
     _wire(userId, host: false);

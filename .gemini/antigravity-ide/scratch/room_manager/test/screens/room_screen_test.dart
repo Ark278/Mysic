@@ -95,7 +95,7 @@ void main() {
     await cleanUp(tester);
   });
 
-  testWidgets('host advertises the room and updates the member count',
+  testWidgets('host advertises the room once, not again when someone joins',
       (tester) async {
     await startHost(tester);
     await openRoom(tester, host);
@@ -107,13 +107,8 @@ void main() {
     await join(tester, 'Bob');
     await pumpUntil(tester, () => find.text('Bob').evaluate().isNotEmpty,
         reason: 'Bob listed');
-    await pumpUntil(
-        tester,
-        () =>
-            bonsoir.lastBroadcast.started &&
-            bonsoir.lastBroadcast.service.attributes['member_count'] == '2',
-        reason: 'advertised count 2');
-    expect(bonsoir.lastBroadcast.service.attributes['room_code'], code);
+    expect(bonsoir.broadcasts, [ad]);
+    expect(ad.stopped, isFalse);
     expect(find.text('2'), findsOneWidget); // member badge
     await cleanUp(tester);
   });
@@ -346,8 +341,12 @@ void main() {
 
     await tester
         .runAsync(() => host.roomManager!.endRoom(notifyClients: false));
+    await pumpUntil(tester, () => bob.isReconnecting,
+        reason: 'client notices the drop');
+    await tester.pump();
+    expect(find.text('Connection lost. Reconnecting…'), findsOneWidget);
     await pumpUntil(tester, () => bob.lastEndReason != null,
-        reason: 'client notices the end');
+        reason: 'client gives up');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     expect(find.byType(RoomScreen), findsNothing);

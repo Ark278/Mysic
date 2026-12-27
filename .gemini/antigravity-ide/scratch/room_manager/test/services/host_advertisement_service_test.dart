@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:room_manager/services/host_advertisement_service.dart';
 
@@ -34,32 +36,23 @@ void main() {
     expect(platform.lastBroadcast.service.name, 'Jazz Night: Friday!');
   });
 
-  test('updateMemberCount re-broadcasts with the new count, same identity',
-      () async {
-    await ad.start(name: 'Jazz', roomCode: 'JAZZ01', port: 5000);
-    final first = platform.lastBroadcast;
-    await ad.updateMemberCount(4);
-
-    expect(first.stopped, isTrue);
-    expect(platform.broadcasts, hasLength(2));
-    final b = platform.lastBroadcast;
-    expect(b.started, isTrue);
-    expect(b.service.name, 'Jazz');
-    expect(b.service.port, 5000);
-    expect(b.service.attributes, {'room_code': 'JAZZ01', 'member_count': '4'});
-  });
-
-  test('stop stops the broadcast; later updates do nothing', () async {
+  test('stop stops the broadcast', () async {
     await ad.start(name: 'Jazz', roomCode: 'JAZZ01');
     await ad.stop();
     expect(platform.lastBroadcast.stopped, isTrue);
-    await ad.updateMemberCount(3);
-    expect(platform.broadcasts, hasLength(1));
   });
 
-  test('updateMemberCount before start does nothing', () async {
-    await ad.updateMemberCount(3);
-    expect(platform.broadcasts, isEmpty);
+  test('a room replaced or ended before Android confirms it is still taken '
+      'down', () async {
+    platform.confirmDelay = const Duration(milliseconds: 50);
+    unawaited(ad.start(name: 'A', roomCode: 'AAAAAA'));
+    unawaited(ad.stop());
+    await ad.start(name: 'B', roomCode: 'BBBBBB');
+    expect(platform.broadcasts.first.stopped, isTrue);
+    expect(platform.lastBroadcast.service.name, 'B');
+    expect(platform.lastBroadcast.stopped, isFalse);
+    await ad.stop();
+    expect(platform.lastBroadcast.stopped, isTrue);
   });
 
   test('starting again replaces the previous broadcast', () async {
@@ -70,14 +63,14 @@ void main() {
     expect(platform.lastBroadcast.service.name, 'B');
   });
 
-  test('a platform failure is swallowed and leaves nothing advertised',
+  test('after a platform failure the next room is advertised',
       () async {
     platform.failInitialize = true;
     await ad.start(name: 'Jazz', roomCode: 'JAZZ01');
     expect(platform.lastBroadcast.started, isFalse);
     platform.failInitialize = false;
-    await ad.updateMemberCount(2);
-    expect(platform.broadcasts, hasLength(1));
+    await ad.start(name: 'Rock', roomCode: 'ROCK01');
+    expect(platform.lastBroadcast.started, isTrue);
     await ad.stop(); // must not throw
   });
 }
