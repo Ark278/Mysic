@@ -58,24 +58,41 @@ class DriftSeek extends DriftAction {
 
 /// Decides how to correct the gap between expected and actual position.
 ///
-/// Call [update] about once a second while playing. The error is averaged
-/// over the last [window] readings, and no action is taken until the window
-/// is full. After a nudge or seek the history is cleared, because readings
-/// taken during a correction no longer describe the steady state.
+/// Call [update] about once a second while playing. It looks at the median of
+/// the last [window] readings, and takes no action until the window is full.
+/// After a nudge or seek the history is cleared, because readings taken during
+/// a correction no longer describe the steady state.
+///
+/// Every correction can be heard, a seek most of all (the sound stops while
+/// the player restarts), so corrections are kept rare:
+///
+/// * After a start or an offset change ([resettle]) the position is trimmed to
+///   within [deadbandMs]. From then on only errors above [holdBandMs] count.
+/// * Errors up to [hardSeekMs] are removed by playing slightly faster or
+///   slower. Only larger ones are worth a seek.
 class DriftController {
-  /// Creates a controller. Defaults follow the plan: 8 ms deadband, 60 ms
-  /// hard-seek threshold, 2% speed nudge, 3-reading window.
+  /// Creates a controller.
   DriftController({
     this.deadbandMs = 8,
-    this.hardSeekMs = 60,
+    this.holdBandMs = 25,
+    this.hardSeekMs = 250,
     this.nudgeRate = 0.02,
+    this.fastNudgeRate = 0.04,
+    this.fastNudgeAboveMs = 60,
+    this.maxNudgeMs = 10000,
+    this.maxTrims = 3,
     this.window = 3,
     this.seekCostMs = 0,
   }) : assert(window > 0),
-       assert(nudgeRate > 0 && nudgeRate < 1);
+       assert(holdBandMs >= deadbandMs),
+       assert(nudgeRate > 0 && nudgeRate < 1),
+       assert(fastNudgeRate > 0 && fastNudgeRate < 1);
 
-  /// Errors with magnitude at or below this are ignored.
+  /// While trimming, errors with magnitude at or below this are ignored.
   final int deadbandMs;
+
+  /// Once trimmed, errors with magnitude at or below this are ignored.
+  final int holdBandMs;
 
   /// Errors with magnitude above this trigger a seek instead of a nudge.
   final int hardSeekMs;
@@ -83,38 +100,82 @@ class DriftController {
   /// Fractional speed change used for nudges.
   final double nudgeRate;
 
-  /// Number of readings averaged.
+  /// Speed change for errors above [fastNudgeAboveMs].
+  final double fastNudgeRate;
+
+  /// See [fastNudgeRate].
+  final int fastNudgeAboveMs;
+
+  /// Longest single nudge.
+  final int maxNudgeMs;
+
+  /// Trimming stops after this many nudges in a row, even if the readings are
+  /// too unsteady to get within [deadbandMs].
+  final int maxTrims;
+
+  /// Number of readings the median is taken of.
   final int window;
 
   /// Time a seek takes to take effect; added to seek targets.
   int seekCostMs;
 
   final List<int> _errors = [];
+  bool _trimming = true;
+  int _trims = 0;
 
-  /// Averaged `actual - expected` error in ms, or `null` with no readings.
-  double? get smoothedErrorMs =>
-      _errors.isEmpty ? null : _errors.reduce((a, b) => a + b) / _errors.length;
+  /// Median `actual - expected` error in ms, or `null` with no readings.
+  double? get smoothedErrorMs {
+    if (_errors.isEmpty) return null;
+    final sorted = [..._errors]..sort();
+    final mid = sorted.length ~/ 2;
+    return sorted.length.isOdd
+        ? sorted[mid].toDouble()
+        : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
 
   /// Feeds one reading taken at the same instant and returns the action.
-  DriftAction update({required int expectedMs, required int actualMs}) {
+  /// Without [allowSeek], large errors are nudged as well.
+  DriftAction update({
+    required int expectedMs,
+    required int actualMs,
+    bool allowSeek = true,
+  }) {
     _errors.add(actualMs - expectedMs);
     if (_errors.length > window) _errors.removeAt(0);
     if (_errors.length < window) return const DriftNone();
 
     final err = smoothedErrorMs!;
     final magnitude = err.abs();
-    if (magnitude <= deadbandMs) return const DriftNone();
+    if (magnitude <= deadbandMs) _trimming = false;
+    if (magnitude <= (_trimming ? deadbandMs : holdBandMs)) {
+      return const DriftNone();
+    }
 
     reset();
-    if (magnitude > hardSeekMs) return DriftSeek(expectedMs + seekCostMs);
+    if (magnitude > hardSeekMs && allowSeek) {
+      resettle();
+      return DriftSeek(expectedMs + seekCostMs);
+    }
+    if (!_trimming) resettle();
+    if (++_trims >= maxTrims) _trimming = false;
     // Ahead (err > 0) -> slow down; behind -> speed up. At rate r, holding
     // the speed for t ms shifts the position by r * t ms.
-    final speed = err > 0 ? 1 - nudgeRate : 1 + nudgeRate;
-    return DriftNudge(speed, (magnitude / nudgeRate).round());
+    final rate = magnitude > fastNudgeAboveMs ? fastNudgeRate : nudgeRate;
+    final speed = err > 0 ? 1 - rate : 1 + rate;
+    final ms = (magnitude / rate).round();
+    return DriftNudge(speed, ms > maxNudgeMs ? maxNudgeMs : ms);
   }
 
   /// Clears the reading history (call after any seek, pause or track change).
   void reset() => _errors.clear();
+
+  /// Clears the history and trims to within [deadbandMs] again (call after a
+  /// start, or when the target position was moved on purpose).
+  void resettle() {
+    reset();
+    _trimming = true;
+    _trims = 0;
+  }
 }
 
 /// How to start playback; see [PlayStartPlanner.plan].

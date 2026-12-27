@@ -40,12 +40,18 @@ class ClockSample {
 /// Estimates the offset between the local monotonic clock and the server
 /// clock.
 ///
-/// Samples older than [maxSampleAgeMs] are forgotten, so the estimate follows
-/// slow clock drift and recovers if the network's base latency changes. From
-/// the remaining samples the [keepBest] with the lowest RTT are kept and the
-/// median of their offsets is used. A new sample whose RTT is more than
-/// [rejectFactor] times the current best RTT (and more than
-/// [minRejectSlackMs] above it) is rejected as an outlier.
+/// A sample can be wrong by at most half its RTT, plus what the two clocks
+/// have drifted apart since it was taken ([skewPpm]). The [keepBest] samples
+/// with the smallest such uncertainty are used, and the estimate is the median
+/// of their offsets. So a good sample keeps counting while the Wi-Fi is slow,
+/// and the estimate (and with it the playback position every phone aims for)
+/// does not move around with network delays.
+///
+/// A new sample whose uncertainty is more than [rejectFactor] times the best
+/// one (and more than [minRejectSlackMs] above it) is rejected as an outlier.
+/// A new sample that cannot agree with the kept ones is set aside; after
+/// [stepSamples] such samples in a row that agree with each other, a clock has
+/// jumped (a phone slept, say) and they replace the old ones.
 class ClockSync {
   /// Creates a clock sync.
   ///
@@ -57,7 +63,9 @@ class ClockSync {
     this.keepBest = 3,
     this.rejectFactor = 2.0,
     this.minRejectSlackMs = 5,
-    this.maxSampleAgeMs = 60000,
+    this.maxSampleAgeMs = 600000,
+    this.skewPpm = 50,
+    this.stepSamples = 3,
   }) : nowMs = nowMs ?? monotonicEpochClock();
 
   /// Local monotonic clock, in ms.
@@ -66,17 +74,25 @@ class ClockSync {
   /// Number of lowest-RTT samples the offset is computed from.
   final int keepBest;
 
-  /// Samples with RTT above `rejectFactor * bestRttMs` are rejected.
+  /// Samples with an uncertainty above `rejectFactor` times the best one are
+  /// rejected.
   final double rejectFactor;
 
-  /// A sample is never rejected if its RTT is within this many ms of the
+  /// A sample is never rejected if it is within this many ms of the
   /// best, which avoids rejecting everything when the best RTT is ~0 ms.
   final int minRejectSlackMs;
 
   /// Samples older than this (by local receive time) are dropped.
   final int maxSampleAgeMs;
 
+  /// Assumed worst drift between two phone clocks, in parts per million.
+  final double skewPpm;
+
+  /// Samples needed to accept that a clock has jumped.
+  final int stepSamples;
+
   final List<ClockSample> _samples = [];
+  final List<ClockSample> _disagreeing = [];
   double _offsetMs = 0;
 
   /// Whether at least one sample has been accepted.
@@ -105,14 +121,29 @@ class ClockSync {
     final sample = ClockSample(t0, serverTs, t1);
     if (sample.rttMs < 0) return false;
     _samples.removeWhere((s) => t1 - s.t1 > maxSampleAgeMs);
-    final best = bestRttMs;
-    if (best != null &&
-        sample.rttMs > best * rejectFactor &&
-        sample.rttMs > best + minRejectSlackMs) {
-      return false;
+    if (_samples.any((s) => !_agree(s, sample))) {
+      _disagreeing.removeWhere((s) => !_agree(s, sample));
+      _disagreeing.add(sample);
+      if (_disagreeing.length < stepSamples) return false;
+      _samples
+        ..clear()
+        ..addAll(_disagreeing);
+      _disagreeing.clear();
+      _recompute(t1);
+      return true;
+    }
+    _disagreeing.clear();
+    if (_samples.isNotEmpty) {
+      final best = _samples
+          .map((s) => _uncertaintyMs(s, t1))
+          .reduce((a, b) => a < b ? a : b);
+      final own = _uncertaintyMs(sample, t1);
+      if (own > best * rejectFactor && own > best + minRejectSlackMs) {
+        return false;
+      }
     }
     _samples.add(sample);
-    _recompute();
+    _recompute(t1);
     return true;
   }
 
@@ -142,11 +173,24 @@ class ClockSync {
   /// Forgets all samples (e.g. after reconnecting to a different server).
   void reset() {
     _samples.clear();
+    _disagreeing.clear();
     _offsetMs = 0;
   }
 
-  void _recompute() {
-    final best = [..._samples]..sort((a, b) => a.rttMs.compareTo(b.rttMs));
+  double _uncertaintyMs(ClockSample s, int now) =>
+      s.rttMs / 2 + (now - s.t1) * skewPpm / 1e6;
+
+  /// Whether both samples can be right if neither clock jumped. The 2 ms allow
+  /// for rounding to whole ms.
+  bool _agree(ClockSample old, ClockSample fresh) =>
+      (old.offsetMs - fresh.offsetMs).abs() <=
+      _uncertaintyMs(old, fresh.t1) + fresh.rttMs / 2 + 2;
+
+  void _recompute(int now) {
+    final best = [..._samples]
+      ..sort(
+        (a, b) => _uncertaintyMs(a, now).compareTo(_uncertaintyMs(b, now)),
+      );
     final offsets = best.take(keepBest).map((s) => s.offsetMs).toList()..sort();
     final mid = offsets.length ~/ 2;
     _offsetMs = offsets.length.isOdd

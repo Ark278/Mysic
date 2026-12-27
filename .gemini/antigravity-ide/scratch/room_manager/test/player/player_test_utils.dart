@@ -149,6 +149,9 @@ class FakeAudioBackend implements AudioBackend {
   bool get playing => _playing;
 
   @override
+  bool get buffering => false;
+
+  @override
   Future<void> dispose() async => disposed = true;
 }
 
@@ -243,6 +246,7 @@ class PlayerHarness {
         pingInterval: const Duration(milliseconds: 5),
         driftInterval: driftInterval,
         fileTimeout: const Duration(seconds: 5),
+        settleMs: 60,
       );
 
   /// Host device: server + hub (+ service unless [withService] is false).

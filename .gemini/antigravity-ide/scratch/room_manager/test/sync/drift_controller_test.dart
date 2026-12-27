@@ -36,7 +36,7 @@ void main() {
       final d = DriftController();
       d.update(expectedMs: 1000, actualMs: 1000);
       d.update(expectedMs: 2000, actualMs: 2000);
-      // One reading 20 ms off -> mean 6.7 ms, inside deadband.
+      // One reading 20 ms off does not move the median.
       expect(d.update(expectedMs: 3000, actualMs: 3020), isA<DriftNone>());
     });
 
@@ -63,21 +63,54 @@ void main() {
       expect(n.durationMs, 1500);
     });
 
-    test('60 ms is still a nudge, beyond is a seek with seek cost', () {
+    test('250 ms is still a nudge, beyond is a seek with seek cost', () {
       final d = DriftController(seekCostMs: 30);
       DriftAction a = const DriftNone();
       for (var i = 0; i < 3; i++) {
-        a = d.update(expectedMs: 1000, actualMs: 1060);
+        a = d.update(expectedMs: 1000, actualMs: 1250);
       }
-      expect(a, isA<DriftNudge>());
+      expect((a as DriftNudge).speed, closeTo(0.96, 1e-9));
+      expect(a.durationMs, 6250);
       for (var i = 0; i < 3; i++) {
-        a = d.update(expectedMs: 1000, actualMs: 1061);
+        a = d.update(expectedMs: 1000, actualMs: 1251);
       }
       expect((a as DriftSeek).toMs, 1030);
     });
 
+    test('without allowSeek a large error is nudged, for at most 10 s', () {
+      final d = DriftController(window: 1);
+      final a = d.update(expectedMs: 9000, actualMs: 4000, allowSeek: false);
+      expect((a as DriftNudge).speed, closeTo(1.04, 1e-9));
+      expect(a.durationMs, 10000);
+    });
+
+    test('once trimmed, only errors above the hold band are corrected', () {
+      final d = DriftController(window: 1);
+      d.update(expectedMs: 0, actualMs: 3); // in sync
+      expect(d.update(expectedMs: 0, actualMs: 25), isA<DriftNone>());
+      // Beyond it, the error is trimmed to the deadband again.
+      expect(d.update(expectedMs: 0, actualMs: 26), isA<DriftNudge>());
+      expect(d.update(expectedMs: 0, actualMs: 10), isA<DriftNudge>());
+      expect(d.update(expectedMs: 0, actualMs: 5), isA<DriftNone>());
+      d.resettle(); // e.g. the user moved the offset by 10 ms
+      expect(d.update(expectedMs: 0, actualMs: 10), isA<DriftNudge>());
+    });
+
+    test('gives up trimming unsteady readings after three nudges', () {
+      final d = DriftController(window: 1);
+      for (final e in [20, -20, 20]) {
+        expect(d.update(expectedMs: 0, actualMs: e), isA<DriftNudge>());
+      }
+      expect(d.update(expectedMs: 0, actualMs: -20), isA<DriftNone>());
+    });
+
     test('thresholds are configurable', () {
-      final d = DriftController(deadbandMs: 2, hardSeekMs: 10, window: 1);
+      final d = DriftController(
+        deadbandMs: 2,
+        holdBandMs: 2,
+        hardSeekMs: 10,
+        window: 1,
+      );
       expect(d.update(expectedMs: 0, actualMs: 2), isA<DriftNone>());
       expect(d.update(expectedMs: 0, actualMs: 5), isA<DriftNudge>());
       expect(d.update(expectedMs: 0, actualMs: -11), isA<DriftSeek>());

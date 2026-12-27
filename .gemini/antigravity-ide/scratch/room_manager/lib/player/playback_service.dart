@@ -52,6 +52,8 @@ class PlaybackService extends ChangeNotifier {
     this.lateStartLeadMs = 150,
     this.spinMs = 20,
     this.offsetSeekThresholdMs = 60,
+    this.settleMs = 1200,
+    this.minSeekGapMs = 15000,
   }) : _now = nowMs ?? hub?.nowMs ?? monotonicEpochClock() {
     clock = clockSync ?? ClockSync(nowMs: _now);
     drift = driftController ?? DriftController();
@@ -117,6 +119,15 @@ class PlaybackService extends ChangeNotifier {
   /// An offset change larger than this seeks immediately.
   final int offsetSeekThresholdMs;
 
+  /// How long the audio engine gets after a start or seek before its position
+  /// is trusted. Until sound comes out it reports a position that is too far
+  /// ahead ([AudioBackend.position]).
+  final int settleMs;
+
+  /// Shortest time between two drift corrections by seeking, each of which is
+  /// a dropout. Doubles with every such seek until the next start.
+  final int minSeekGapMs;
+
   /// Clock offset to the host.
   late final ClockSync clock;
 
@@ -147,6 +158,10 @@ class PlaybackService extends ChangeNotifier {
   double? _lastErrorMs;
   DriftAction? _lastAction;
   int? _seekCostMs;
+  double? _playingSeekCostMs;
+  int _settledAt = 0;
+  int? _nextDriftSeekAt;
+  int _driftSeeks = 0;
 
   Timer? _resyncTimer;
   Timer? _startTimer;
@@ -434,6 +449,8 @@ class PlaybackService extends ChangeNotifier {
     _driftTimer?.cancel();
     _measureTimer?.cancel();
     _startTimer = _nudgeTimer = _driftTimer = _measureTimer = null;
+    _nextDriftSeekAt = null;
+    _driftSeeks = 0;
   }
 
   Future<void> _start(int anchor) async {
@@ -442,7 +459,7 @@ class PlaybackService extends ChangeNotifier {
     _appliedAnchor = anchor;
     _appliedPausedAt = null;
     _starting = true;
-    drift.reset();
+    drift.resettle();
     final wasNudging = _nudging;
     _nudging = false;
     bool stale() => _disposed || gen != _startGen;
@@ -492,7 +509,7 @@ class PlaybackService extends ChangeNotifier {
           _spinAndPlay(gen, playAtLocalMs, seekTo);
         }
       case PlayLate():
-        await _doPlay(gen, seekTo, measure: false);
+        await _doPlay(gen, seekTo);
     }
   }
 
@@ -504,33 +521,62 @@ class PlaybackService extends ChangeNotifier {
         guard.elapsedMilliseconds <= spinMs + 10) {
       // Busy-wait the last few ms: Timers are only accurate to a few ms.
     }
-    unawaited(_doPlay(gen, startPos, measure: true));
+    unawaited(_doPlay(gen, startPos));
   }
 
-  Future<void> _doPlay(int gen, int startPos, {required bool measure}) async {
+  Future<void> _doPlay(int gen, int startPos) async {
     final calledAt = _now();
     await backend.play();
     if (_disposed || gen != _startGen) return;
     _starting = false;
-    if (measure) _measureStartCost(gen, calledAt, startPos);
+    _settle(calledAt, startPos, planner.recordPlayStartCost);
     _driftTimer = Timer.periodic(driftInterval, (_) => driftTick());
     _notify();
   }
 
-  void _measureStartCost(int gen, int calledAt, int startPos) {
-    final sw = Stopwatch()..start();
-    _measureTimer = Timer.periodic(const Duration(milliseconds: 2), (t) {
-      if (_disposed || gen != _startGen || sw.elapsedMilliseconds > 1000) {
-        t.cancel();
-        return;
-      }
-      final moved = backend.position.inMilliseconds - startPos;
-      if (moved <= 2) return;
-      t.cancel();
-      final cost = _now() - moved - calledAt;
-      if (cost >= 0 && cost <= 500) planner.recordPlayStartCost(cost);
+  /// Leaves the audio engine alone for [settleMs] after a start or seek to
+  /// [fromPos] requested at [calledAt], then hands [record] how long it took
+  /// until sound came out.
+  void _settle(int calledAt, int fromPos, void Function(int costMs) record) {
+    _settledAt = calledAt + settleMs;
+    final gen = _startGen;
+    _measureTimer?.cancel();
+    _measureTimer = Timer(Duration(milliseconds: settleMs), () {
+      _measureTimer = null;
+      if (_disposed || gen != _startGen) return;
+      if (!backend.playing || backend.buffering) return;
+      final moved = backend.position.inMilliseconds - fromPos;
+      final cost = _now() - calledAt - moved;
+      // Near 0 also means that the engine has not corrected its position.
+      if (moved > 0 && cost >= 5) record(cost);
     });
   }
+
+  /// Seeks while playing so that this device is where the room is once sound
+  /// comes out again.
+  void _seekWhilePlaying() {
+    final gen = _startGen;
+    _settledAt = _now() + settleMs;
+    unawaited(_enqueue(() async {
+      final expected = expectedPositionNowMs;
+      if (gen != _startGen || expected == null) return;
+      final to = math.max(0, expected + _playingSeekCost);
+      final calledAt = _now();
+      _settle(calledAt, to, (cost) {
+        final prev = _playingSeekCostMs;
+        _playingSeekCostMs =
+            prev == null ? cost.toDouble() : prev + 0.3 * (cost - prev);
+        drift.seekCostMs = _playingSeekCost;
+      });
+      await backend.seek(Duration(milliseconds: to));
+    }));
+  }
+
+  /// Silence caused by a seek while playing. Until it has been measured, it is
+  /// taken to be a paused seek plus a start.
+  int get _playingSeekCost =>
+      (_playingSeekCostMs ?? (_seekCostMs ?? 0) + planner.playStartCostMs)
+          .round();
 
   void _recordSeekCost(int ms) {
     if (ms < 0 || ms > 1000) return;
@@ -538,7 +584,7 @@ class PlaybackService extends ChangeNotifier {
     final next = prev == null ? ms : (prev + 0.3 * (ms - prev)).round();
     _seekCostMs = next;
     planner.seekCostMs = next;
-    drift.seekCostMs = next;
+    drift.seekCostMs = _playingSeekCost;
   }
 
   // ------------------------------------------------------------------ drift
@@ -555,11 +601,22 @@ class PlaybackService extends ChangeNotifier {
         !backend.playing) {
       return null;
     }
+    if (backend.buffering) {
+      _settledAt = _now() + settleMs;
+      drift.reset();
+      return null;
+    }
+    if (_now() < _settledAt) return null;
     final dur = durationMs;
     if (expected < 0 || (dur != null && expected > dur)) return null;
     final actual = backend.position.inMilliseconds;
     _lastErrorMs = (actual - expected).toDouble();
-    final action = drift.update(expectedMs: expected, actualMs: actual);
+    final nextSeekAt = _nextDriftSeekAt;
+    final action = drift.update(
+      expectedMs: expected,
+      actualMs: actual,
+      allowSeek: nextSeekAt == null || _now() >= nextSeekAt,
+    );
     _apply(action);
     return action;
   }
@@ -580,10 +637,11 @@ class PlaybackService extends ChangeNotifier {
           drift.reset();
           unawaited(_enqueue(() => backend.setSpeed(1.0)));
         });
-      case DriftSeek(:final toMs):
+      case DriftSeek():
         _lastAction = action;
-        drift.reset();
-        unawaited(_enqueue(() => backend.seek(Duration(milliseconds: toMs))));
+        _nextDriftSeekAt = _now() + (minSeekGapMs << math.min(_driftSeeks, 4));
+        _driftSeeks++;
+        _seekWhilePlaying();
     }
     _notify();
   }
@@ -605,7 +663,7 @@ class PlaybackService extends ChangeNotifier {
       _notify();
       return;
     }
-    drift.reset();
+    drift.resettle();
     if (_nudging) {
       _nudgeTimer?.cancel();
       _nudgeTimer = null;
@@ -613,10 +671,10 @@ class PlaybackService extends ChangeNotifier {
       unawaited(_enqueue(() => backend.setSpeed(1.0)));
     }
     if (delta.abs() > offsetSeekThresholdMs) {
-      final expected = expectedPositionNowMs!;
-      final to = math.max(0, expected + (_seekCostMs ?? 0));
-      _lastAction = DriftSeek(to);
-      unawaited(_enqueue(() => backend.seek(Duration(milliseconds: to))));
+      _lastAction = DriftSeek(
+        math.max(0, expectedPositionNowMs! + _playingSeekCost),
+      );
+      _seekWhilePlaying();
     }
     _notify();
   }
