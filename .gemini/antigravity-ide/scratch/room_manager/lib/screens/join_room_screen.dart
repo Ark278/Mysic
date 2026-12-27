@@ -3,6 +3,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import '../models/discovered_room.dart';
 import '../services/discovery_service.dart';
+import '../services/lan_scanner.dart';
 import '../theme.dart';
 import '../widgets/page_layout.dart';
 import '../widgets/room_state_provider.dart';
@@ -10,7 +11,10 @@ import '../models/room.dart';
 import 'room_screen.dart';
 
 class JoinRoomScreen extends StatefulWidget {
-  const JoinRoomScreen({super.key});
+  const JoinRoomScreen({super.key, this.scanner});
+
+  /// Overrides how the Wi-Fi is searched, for tests.
+  final LanScanner? scanner;
 
   @override
   State<JoinRoomScreen> createState() => _JoinRoomScreenState();
@@ -20,7 +24,8 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
   static const _discoveryError =
       'Could not search for rooms. Check that Wi-Fi is on, then try again.';
 
-  final DiscoveryService _discovery = DiscoveryService();
+  late final DiscoveryService _discovery =
+      DiscoveryService(scanner: widget.scanner);
   List<DiscoveredRoom> _rooms = [];
   bool _isScanning = true;
   String? _error;
@@ -41,7 +46,7 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
       if (mounted) {
         setState(() {
           _rooms = rooms;
-          _isScanning = false;
+          if (rooms.isNotEmpty) _isScanning = false;
           _error = null;
         });
       }
@@ -133,7 +138,6 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
       _error = null;
       _rooms = [];
     });
-    _discovery.stop();
     await _startDiscovery();
   }
 

@@ -280,15 +280,18 @@ class PlayerHarness {
     bool withService = true,
     bool withTrack = true,
     Duration driftInterval = const Duration(hours: 1),
+    int? via,
+    Duration reconnectWindow = Duration.zero,
   }) async {
     final d = await _device(name, 'u_$name', skew, withTrack: withTrack);
     d.rm = await RoomManager.createClient(
       host: '127.0.0.1',
-      port: port,
+      port: via ?? port,
       userId: d.userId,
       userName: name,
       deviceId: 'dev_$name',
       roomCode: roomCode,
+      reconnectWindow: reconnectWindow,
     );
     d.rm.addMessageHandler(d.received.add);
     if (withService) d.svc = _service(d, driftInterval: driftInterval);

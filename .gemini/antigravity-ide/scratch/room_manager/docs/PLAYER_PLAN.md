@@ -32,7 +32,7 @@ Bugs:
 - **C** (fixed in PR 1 with per-transfer IDs, one file server per device, streaming hash) `FileTransferService.shareFile` force-closes the previous file server, killing in-flight downloads; only one shared file per device. Also hashes by loading whole files into memory, and `fileExistsLocally` re-hashes every stored file on each share.
 - **D** `RoomManager._onMessage` relays only FILE_* types; any other client message stops at the host. `RoomService` wires a single `onUnhandledMessage` callback to file transfer, so no other service can receive messages.
 - **E** `endRoom` doesn't await `_server.close`, so re-binding the same port right away can fail.
-- Minor: `updateHostAdvertisement` stops/starts mDNS on each member change, so the room flickers in other devices' discovery lists. The receiver's saved file path isn't exposed, so nothing can open a downloaded file by hash.
+- Minor: the receiver's saved file path isn't exposed, so nothing can open a downloaded file by hash.
 
 ## 2. Architecture
 

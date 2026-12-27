@@ -17,6 +17,7 @@ import '../player/player_test_utils.dart' show FakeAudioBackend, MemoryPersisten
 RoomService testRoomService() => RoomService(
       audioBackendFactory: () => FakeAudioBackend(monotonicEpochClock()),
       offsetStore: OffsetStore(persistence: MemoryPersistence()),
+      reconnectWindow: const Duration(seconds: 1),
     );
 
 Future<int> freeTcpPort() async {

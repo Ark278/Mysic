@@ -6,9 +6,11 @@ import 'package:room_manager/models/discovered_room.dart';
 import 'package:room_manager/services/discovery_service.dart';
 
 import 'fake_bonsoir.dart';
+import 'fake_lan_scanner.dart';
 
 void main() {
   late FakeBonsoirPlatform platform;
+  late FakeLanScanner scanner;
   late DiscoveryService discovery;
   late List<List<DiscoveredRoom>> updates;
   late List<Object> errors;
@@ -16,7 +18,9 @@ void main() {
 
   setUp(() {
     platform = FakeBonsoirPlatform.install();
-    discovery = DiscoveryService();
+    scanner = FakeLanScanner();
+    discovery = DiscoveryService(
+        scanner: scanner, scanInterval: const Duration(milliseconds: 20));
     updates = [];
     errors = [];
     sub = discovery.roomsStream.listen(updates.add, onError: errors.add);
@@ -168,5 +172,55 @@ void main() {
     await discovery.start();
     await pumpEventQueue();
     expect(errors.single, isA<StateError>());
+  });
+
+  DiscoveredRoom answering(String name, {int members = 1}) => DiscoveredRoom(
+      name: name,
+      hostIp: '10.0.0.7',
+      port: 42069,
+      roomCode: 'ABC123',
+      memberCount: members);
+
+  Future<void> waitFor(bool Function() cond) async {
+    for (var i = 0; i < 200 && !cond(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(cond(), isTrue);
+  }
+
+  test('a room created later is found without mDNS, and dropped when gone',
+      () async {
+    await discovery.start();
+    await waitFor(() => scanner.scans > 1);
+    expect(updates, isEmpty);
+    scanner.rooms = [answering('Jazz')];
+    await waitFor(() => updates.isNotEmpty && latest().length == 1);
+    scanner.rooms = [answering('Jazz', members: 2)];
+    await waitFor(() => latest().single.memberCount == 2);
+    scanner.rooms = [];
+    await waitFor(() => latest().isEmpty);
+  });
+
+  test('a leftover announcement does not hide the room that is there now',
+      () async {
+    scanner.rooms = [answering('New')];
+    await discovery.start();
+    await waitFor(() => updates.isNotEmpty);
+    await emit(BonsoirDiscoveryServiceResolvedEvent(
+        service: roomService('Old', host: '10.0.0.7')));
+    expect(latest().single.name, 'New');
+  });
+
+  test('an update without an address adds no room', () async {
+    await discovery.start();
+    await emit(BonsoirDiscoveryServiceUpdatedEvent(service: roomService('Jazz')));
+    expect(updates, isEmpty);
+  });
+
+  test('stopping before Android confirms the search still stops it', () async {
+    platform.confirmDelay = const Duration(milliseconds: 50);
+    await discovery.start();
+    await discovery.stop();
+    expect(platform.lastDiscovery.stopped, isTrue);
   });
 }

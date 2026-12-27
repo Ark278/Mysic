@@ -54,7 +54,7 @@ Future<bool> becomes(bool Function() cond,
 }
 
 class Device {
-  Device(this.name, this.storage) : svc = RoomService() {
+  Device(this.name, this.storage) : svc = RoomService(reconnectWindow: const Duration(seconds: 2)) {
     svc.fileTransferService.customStoragePath = storage.path;
   }
   final String name;

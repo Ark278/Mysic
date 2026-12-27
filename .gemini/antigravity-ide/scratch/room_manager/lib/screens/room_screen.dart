@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/room_user.dart';
 import '../services/room_service.dart';
+import '../services/screen_awake.dart';
 import '../widgets/names.dart';
 import '../widgets/page_layout.dart';
 import '../widgets/player_panel.dart';
@@ -25,6 +26,12 @@ class _RoomScreenState extends State<RoomScreen> {
   bool _closing = false;
 
   @override
+  void initState() {
+    super.initState();
+    ScreenAwake.set(true);
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final service = RoomStateProvider.of(context);
@@ -39,7 +46,6 @@ class _RoomScreenState extends State<RoomScreen> {
   }
 
   void _unsubscribe() {
-    _roomService.removeListener(_updateHostAdvertisement);
     _roomService.removeListener(_onRoomChanged);
     _roomService.fileTransferService.removeListener(_onTransferChanged);
   }
@@ -49,6 +55,7 @@ class _RoomScreenState extends State<RoomScreen> {
     if (_subscribed) _unsubscribe();
     _roomService.stopHostAdvertisement();
     _adStarted = false;
+    ScreenAwake.set(false);
     // Leaving as host ends the room for everyone. leaveCurrentRoom()
     // notifies listeners; the tree is locked during dispose, so leave once
     // the current frame's work is done.
@@ -91,17 +98,7 @@ class _RoomScreenState extends State<RoomScreen> {
         roomCode: room.code,
         memberCount: memberCount,
       );
-      _roomService.addListener(_updateHostAdvertisement);
     }
-  }
-
-  void _updateHostAdvertisement() {
-    if (!_roomService.isHost) return;
-    final room = _roomService.currentRoom;
-    if (room == null) return;
-    _roomService.updateHostAdvertisement(
-      _roomService.roomManager?.users.length ?? 1,
-    );
   }
 
   void _leaveRoom() {
@@ -202,6 +199,19 @@ class _RoomScreenState extends State<RoomScreen> {
           ),
           const SizedBox(width: 8),
         ],
+        bottom: _roomService.isReconnecting
+            ? PreferredSize(
+                preferredSize: const Size.fromHeight(36),
+                child: Column(
+                  children: [
+                    Text('Connection lost. Reconnecting…',
+                        style: theme.textTheme.bodyMedium),
+                    const SizedBox(height: 8),
+                    const LinearProgressIndicator(minHeight: 2),
+                  ],
+                ),
+              )
+            : null,
       ),
       body: wide
           ? PageLayout(
